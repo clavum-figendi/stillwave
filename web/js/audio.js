@@ -4,6 +4,7 @@ import {Renderer} from './engine/synth.js';
 // Browser host for the shared engine. Modern browsers run it in an AudioWorklet; older ones
 // (factory WebViews) fall back to a ScriptProcessor. No samples, streams or network requests.
 const FADE_MS = 230;
+const RESUME_MS = 3000;
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export class StillwaveEngine {
@@ -17,8 +18,9 @@ export class StillwaveEngine {
     const settings = this.settings;
     this.analyser = context.createAnalyser(); this.analyser.fftSize = 512;
     this.visualization = new Uint8Array(this.analyser.fftSize);
-    if (context.audioWorklet && typeof AudioWorkletNode === 'function') {
-      await context.audioWorklet.addModule(this.workletUrl);
+    // A worklet module that cannot load (blocked, or evicted from the offline cache) must not prevent playback.
+    const worklet = Boolean(context.audioWorklet) && typeof AudioWorkletNode === 'function' && await context.audioWorklet.addModule(this.workletUrl).then(() => true, () => false);
+    if (worklet) {
       this.node = new AudioWorkletNode(context, 'stillwave', {numberOfInputs: 0, outputChannelCount: [2], processorOptions: {settings}});
       this.node.port.onmessage = event => {
         const data = event.data;
@@ -58,7 +60,8 @@ export class StillwaveEngine {
         this.notes = []; this.since = 0;
         await this.build(this.context);
       } else this.send({type: 'settings', settings: this.settings});
-      await this.context.resume();
+      // resume() can stay pending forever when autoplay is blocked; never leave the transport waiting on it.
+      await Promise.race([this.context.resume(), wait(RESUME_MS)]);
       if (token !== this.generation) return;
       if (this.context.state !== 'running') throw Error('Audio is blocked. Tap play again to allow sound.');
       this.send({type: 'playing', value: true});

@@ -34,7 +34,8 @@ class OfflineSetupTests(unittest.TestCase):
             env={**os.environ,'PATH':temp+os.pathsep+os.environ['PATH'],'ADB_TEST_TRACE':str(trace),
                  'TEST_API':str(api),'TEST_QEMU':qemu,'TEST_WIFI':wifi,'TEST_DATA':data,'TEST_ROOT_ALLOWED':root_allowed,
                  'TEST_ACTIVE':active,'TEST_AIRPLANE':airplane}
-            result=subprocess.run(['bash',str(helper),str(api)],env=env,text=True,capture_output=True,timeout=5)
+            # The negative cases exhaust all polls and start a fresh Python adb double for each query.
+            result=subprocess.run(['bash',str(helper),str(api)],env=env,text=True,capture_output=True,timeout=30)
             calls=json.loads(trace.read_text()) if trace.exists() else []
             return result,calls
 

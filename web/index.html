@@ -27,6 +27,10 @@
     <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/></symbol>
     <symbol id="i-offline" viewBox="0 0 24 24"><path d="M12 20a1.4 1.4 0 1 0 0-.1M8.5 15.5a5 5 0 0 1 7 0M5 12a10 10 0 0 1 14 0M2 8.5a14.5 14.5 0 0 1 20 0"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></symbol>
+    <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="M7 4h10a1 1 0 0 1 1 1v15l-6-4-6 4V5a1 1 0 0 1 1-1z"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M5 7h14M10 7V4.5h4V7M7 7l1 13h8l1-13M10.5 11v5.5M13.5 11v5.5"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1.2 1.2M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1.2-1.2"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4.5V9h-4.5"/></symbol>
     <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9a4.5 4.5 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/></symbol>
     <symbol id="i-chords" viewBox="0 0 24 24"><path d="M4 8h16M4 12h16M4 16h16" opacity=".35"/><circle cx="8" cy="16" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="16" cy="8" r="1.8" fill="currentColor"/></symbol>
     <symbol id="i-melody" viewBox="0 0 24 24"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></symbol>
@@ -71,6 +75,7 @@
   <header class="top">
     <span class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 13c4-8 8 8 13 0s9-8 13 0M3 21c4-8 8 8 13 0s9-8 13 0"/></svg>stillwave</span>
     <span class="top-actions">
+      <button type="button" class="icon-btn" id="presetsButton" aria-label="Saved sounds" title="Saved sounds"><svg><use href="#i-bookmark"/></svg></button>
       <button type="button" class="icon-btn" id="infoButton" aria-label="How it works" title="How it works"><svg><use href="#i-info"/></svg></button>
       <button type="button" class="icon-btn" id="settingsButton" aria-label="Settings" title="Settings"><svg><use href="#i-gear"/></svg></button>
     </span>
@@ -79,6 +84,7 @@
   <main id="main">
     <section class="stage" aria-labelledby="title">
       <canvas id="score" aria-hidden="true"></canvas>
+      <div class="breath" id="breath" aria-hidden="true" hidden><i id="breathRing"></i><span><b id="breathWord"></b><span id="breathCount"></span></span></div>
       <div class="stage-text">
         <p class="kicker" id="kicker">Focus</p>
         <h1 id="title">Ambient</h1>
@@ -105,6 +111,7 @@
     </section>
 
     <p class="status" id="status" role="status" aria-live="polite"></p>
+    <p class="update"><button type="button" class="btn" id="updateButton" hidden><svg><use href="#i-refresh"/></svg>Update ready · reload</button></p>
   </main>
 
   <footer class="transport">
@@ -122,9 +129,21 @@
 </dialog>
 
 <dialog class="sheet" id="timerSheet" aria-labelledby="timerTitle">
-  <div class="sheet-head"><h2 id="timerTitle">Session length</h2><button type="button" class="icon-btn" data-close aria-label="Close"><svg><use href="#i-close"/></svg></button></div>
+  <div class="sheet-head"><h2 id="timerTitle">Session</h2><button type="button" class="icon-btn" data-close aria-label="Close"><svg><use href="#i-close"/></svg></button></div>
   <div class="choices" role="radiogroup" aria-label="Session length" id="durations"></div>
+  <div class="row-line"><label for="customDuration">Custom length</label><span class="inline"><input type="number" id="customDuration" min="1" max="720" step="1" inputmode="numeric" placeholder="1–720" aria-describedby="customUnit"><span class="unit" id="customUnit">min</span></span></div>
+  <div class="row-line"><span id="fadeLabel">Fade out</span><span class="seg" role="radiogroup" aria-labelledby="fadeLabel" id="fades"></span></div>
   <p class="fine">The sound fades out when time is up. Pause keeps your place; stop resets it.</p>
+  <div class="row-line"><span id="breathLabel">Breathing guide</span><span class="seg" role="radiogroup" aria-labelledby="breathLabel" id="breaths"></span></div>
+  <p class="fine" id="breathNote"></p>
+</dialog>
+
+<dialog class="sheet" id="presetsSheet" aria-labelledby="presetsTitle">
+  <div class="sheet-head"><h2 id="presetsTitle">Saved sounds</h2><button type="button" class="icon-btn" data-close aria-label="Close"><svg><use href="#i-close"/></svg></button></div>
+  <form class="save-row" id="presetForm"><input type="text" id="presetName" maxlength="40" autocomplete="off" aria-label="Name for the current sound"><button type="submit" class="btn" id="presetSave"><svg><use href="#i-bookmark"/></svg>Save</button></form>
+  <ul class="presets" id="presetList" aria-label="Saved sounds"></ul>
+  <p class="fine" id="presetStatus" role="status"></p>
+  <div class="row-line" id="shareRow"><span>Share the current sound</span><button type="button" class="btn" id="shareButton"><svg><use href="#i-link"/></svg>Copy link</button></div>
 </dialog>
 
 <dialog class="sheet" id="settingsSheet" aria-labelledby="settingsTitle">
@@ -141,7 +160,7 @@
       <label class="field"><span>Timbre</span><select data-key="synth" id="synth"></select></label>
       <label class="field"><span>Key</span><select data-key="key" id="key"></select></label>
       <label class="field"><span>Scale</span><select data-key="scale" id="scale"></select></label>
-      <label class="field"><span>Seed</span><input type="number" id="seed" min="1" step="1" inputmode="numeric"></label>
+      <label class="field"><span>Seed</span><input type="number" id="seed" min="1" max="9007199254740991" step="1" inputmode="numeric"></label>
     </div>
     <div class="pulse">
       <h3><svg><use href="#i-pulse"/></svg>Rhythmic pulse</h3>
@@ -164,9 +183,22 @@
   <ul class="facts">
     <li><svg><use href="#i-melody"/></svg><span><b>Composed live, never looped.</b> Chords, melodies and rhythms are written on your device as you listen.</span></li>
     <li><svg><use href="#i-pulse"/></svg><span><b>Optional pulse.</b> A soft loudness modulation on the music. Turn it off in Settings › Advanced.</span></li>
-    <li><svg><use href="#i-offline"/></svg><span><b>Private and offline.</b> No account, stream or tracking. Save it once to listen anywhere.</span></li>
+    <li><svg><use href="#i-offline"/></svg><span><b>Private and offline.</b> No account, stream or tracking. After one visit it works without a connection.</span></li>
     <li><svg><use href="#i-volume"/></svg><span><b>Listen gently.</b> Start quiet and take breaks. This is a listening aid, not a treatment.</span></li>
+    <li><svg><use href="#i-bookmark"/></svg><span><b>Keep what you like.</b> Save a sound with its mix and seed<span id="shareFact">, or copy a link that recreates it on another device</span>.</span></li>
   </ul>
+  <details class="research" id="shortcuts">
+    <summary>Keyboard shortcuts</summary>
+    <dl class="keys">
+      <dt><kbd>Space</kbd></dt><dd>Play or pause</dd>
+      <dt><kbd>S</kbd></dt><dd>Stop</dd>
+      <dt><kbd>N</kbd></dt><dd>New variation</dd>
+      <dt><kbd>+</kbd> <kbd>−</kbd></dt><dd>Volume</dd>
+      <dt><kbd>M</kbd> <kbd>T</kbd> <kbd>B</kbd></dt><dd>Mix, session, saved sounds</dd>
+      <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>Move within modes, styles and atmospheres</dd>
+      <dt><kbd>?</kbd></dt><dd>This sheet</dd>
+    </dl>
+  </details>
   <details class="research" id="about">
     <summary>Research, limits &amp; credits</summary>
     <p>Woods et al. (2024), <i>Rapid modulation in music supports attention in listeners with attentional difficulties</i>, Communications Biology 7, 1376, studied amplitude-modulated music. Effects varied with listening order and self-reported attentional difficulty; it does not show that one pulse rate helps everyone.<sup>1</sup> Its stimuli confined modulation to 200 Hz–1 kHz; Stillwave modulates its whole music bus, so it does <b>not</b> reproduce those stimuli. Focus 16 Hz is a starting point; other rates are experimental independent modulation.</p>

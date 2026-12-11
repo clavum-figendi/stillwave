@@ -14,6 +14,10 @@
   var SCALES = Object.freeze(["auto", "major", "minor", "dorian", "lydian", "mixolydian"]);
   var THEMES = Object.freeze(["auto", "paper", "sand", "moss", "dusk", "night", "graphite"]);
   var DURATIONS = Object.freeze([0, 15, 25, 45, 60, 90]);
+  var MAX_DURATION = 720;
+  var FADES = Object.freeze([0, 15, 60, 300]);
+  var BREATHS = Object.freeze(["off", "calm", "box", "478"]);
+  var SOUND_KEYS = Object.freeze(["mode", "style", "synth", "key", "scale", "brightness", "space", "stereo", "density", "musicVolume", "bassVolume", "melodyVolume", "beatVolume", "intensity", "rateHz", "ambience", "ambienceVolume", "seed"]);
   var STORAGE_KEY = "stillwave.settings.v1";
   var VERSION = 2;
   function loadSettings(storage) {
@@ -43,6 +47,12 @@
   var choose = (value, allowed, fallback) => allowed.indexOf(value) !== -1 ? value : fallback;
   var bounded = (value, low, high, fallback) => (typeof value === "number" || typeof value === "string" && value.trim() !== "") && Number.isFinite(Number(value)) ? Math.max(low, Math.min(high, Number(value))) : fallback;
   var boolean = (value, fallback) => typeof value === "boolean" ? value : fallback;
+  var randomSeed = () => Math.floor(Math.random() * 2147483646) + 1;
+  function pickSound(settings) {
+    const sound = {};
+    for (const key of SOUND_KEYS) sound[key] = settings[key];
+    return sound;
+  }
   function normalizeSettings(input) {
     const raw = input && typeof input === "object" && !Array.isArray(input) ? input : {};
     const mode = choose(raw.mode, MODES, "focus");
@@ -67,14 +77,80 @@
       textScale: choose(raw.textScale, [1, 1.15, 1.3], 1),
       motionEnabled: boolean(raw.motionEnabled, true),
       visualizer: boolean(raw.visualizer, true),
+      breath: choose(raw.breath, BREATHS, "off"),
       volume: bounded(raw.volume, 0, 1, 0.55),
       intensity: bounded(raw.intensity, 0, 0.6, defaults.intensity),
       rateHz: bounded(raw.rateHz, 0.25, 32, defaults.rateHz),
       ambience: choose(raw.ambience, AMBIENCES, "none"),
       ambienceVolume: bounded(raw.ambienceVolume, 0, 1, 0.3),
-      duration: choose(raw.duration, DURATIONS, 25),
-      seed: Number.isSafeInteger(raw.seed) && raw.seed > 0 ? raw.seed : Math.floor(Math.random() * 2147483646) + 1
+      duration: Number.isInteger(raw.duration) && raw.duration >= 0 && raw.duration <= MAX_DURATION ? raw.duration : 25,
+      fadeOut: choose(raw.fadeOut, FADES, 15),
+      seed: Number.isSafeInteger(raw.seed) && raw.seed > 0 ? raw.seed : randomSeed()
     };
+  }
+
+  // web/js/presets.js
+  var PRESETS_KEY = "stillwave.presets.v1";
+  var MAX_PRESETS = 24;
+  var MAX_NAME = 40;
+  var TEXT_KEYS = ["mode", "style", "synth", "scale", "ambience"];
+  var cleanName = (value) => typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, MAX_NAME) : "";
+  function normalizePresets(input) {
+    const presets = [], names = /* @__PURE__ */ Object.create(null);
+    for (const entry of Array.isArray(input) ? input : []) {
+      const name = cleanName(entry && entry.name);
+      if (!name || names[name] || !entry.sound || typeof entry.sound !== "object") continue;
+      names[name] = true;
+      presets.push({ name, sound: pickSound(normalizeSettings(entry.sound)) });
+      if (presets.length === MAX_PRESETS) break;
+    }
+    return presets;
+  }
+  function loadPresets(storage) {
+    try {
+      return normalizePresets(JSON.parse((storage || window.localStorage).getItem(PRESETS_KEY)));
+    } catch (error) {
+      return [];
+    }
+  }
+  function savePresets(presets, storage) {
+    try {
+      (storage || window.localStorage).setItem(PRESETS_KEY, JSON.stringify(normalizePresets(presets)));
+      return true;
+    } catch (error) {
+      return false;
+    }
+  }
+  function upsertPreset(presets, name, settings) {
+    const clean = cleanName(name), rest = presets.filter((preset) => preset.name !== clean);
+    return clean && rest.length < MAX_PRESETS ? [{ name: clean, sound: pickSound(normalizeSettings(settings)) }].concat(rest) : null;
+  }
+  function uniqueName(presets, base) {
+    const taken = /* @__PURE__ */ Object.create(null);
+    for (const preset of presets) taken[preset.name] = true;
+    for (let n = 1; ; n++) {
+      const suffix = n === 1 ? "" : " ".concat(n), name = cleanName(base).slice(0, MAX_NAME - suffix.length).trim() + suffix;
+      if (!taken[name]) return name;
+    }
+  }
+  function encodeSound(settings) {
+    const sound = pickSound(normalizeSettings(settings));
+    return SOUND_KEYS.map((key) => "".concat(key, "=").concat(encodeURIComponent(sound[key]))).join("&");
+  }
+  function decodeSound(fragment) {
+    const raw = {};
+    let found = false;
+    for (const pair of String(fragment).replace(/^#/, "").split("&")) {
+      const at = pair.indexOf("="), key = pair.slice(0, at);
+      if (at < 1 || SOUND_KEYS.indexOf(key) === -1) continue;
+      try {
+        const value = decodeURIComponent(pair.slice(at + 1));
+        raw[key] = TEXT_KEYS.indexOf(key) !== -1 ? value : value === "" ? NaN : Number(value);
+        found = true;
+      } catch (error) {
+      }
+    }
+    return found ? pickSound(normalizeSettings(raw)) : null;
   }
 
   // web/js/native.js
@@ -841,6 +917,8 @@
       this.voiceSeed = new Rng((settings.seed ^ 625341585) >>> 0);
       this.playing = false;
       this.envelope = 0;
+      this.played = 0;
+      this.session = 1;
       this.volume = settings.volume;
       this.intensity = settings.intensity;
       this.rate = settings.rateHz;
@@ -1014,6 +1092,7 @@
       const texture = AMBIENCES2.indexOf(s.ambience);
       const allMuted = s.musicVolume === 0 && s.bassVolume === 0 && s.melodyVolume === 0 && s.beatVolume === 0 && (texture < 0 || s.ambienceVolume === 0);
       const targetVolume = allMuted ? 0 : s.volume, toneTarget = this.toneTarget();
+      const limit = s.duration * 60 * sr, fade = Math.min(limit, s.fadeOut * sr);
       this.composeUntil(this.frames + frameCount + Math.round(sr * 0.1));
       const st = this.composer.style;
       for (let n = 0; n < frameCount; n++, this.frames++) {
@@ -1041,6 +1120,9 @@
         for (let i = 0; i < this.textures.length; i++) this.textures[i] += ((i === texture ? 1 : 0) - this.textures[i]) * this.smooth;
         if ((this.frames & 1023) === 0) this.updateReverb();
         this.envelope = this.playing ? Math.min(1, this.envelope + 1 / (sr * 0.4)) : Math.max(0, this.envelope - 1 / (sr * 0.18));
+        if (this.playing) this.played++;
+        const remaining = limit - this.played, ending = remaining > 0 ? remaining / fade : 0;
+        this.session = this.rampTo(this.session, fade > 0 && remaining < fade ? ending * ending : 1);
         this.wow += 0.45 / sr;
         if (this.wow >= 1) this.wow -= 1;
         this.flutter += 6.1 / sr;
@@ -1158,7 +1240,7 @@
         R0 = midS - side;
         const peak = Math.max(Math.abs(L0), Math.abs(R0));
         this.limit = peak * this.limit > 0.7 ? 0.7 / peak : Math.min(1, this.limit + 2e-5);
-        const gain = this.volume * this.envelope * 0.9;
+        const gain = this.volume * this.envelope * this.session * 0.9;
         const outL = gain === 0 ? 0 : Math.tanh(L0 * this.limit) * gain, outR = gain === 0 ? 0 : Math.tanh(R0 * this.limit) * gain;
         if (right) {
           left[n] = outL;
@@ -1182,6 +1264,7 @@
 
   // web/js/audio.js
   var FADE_MS = 230;
+  var RESUME_MS = 3e3;
   var wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   var StillwaveEngine = class {
     constructor() {
@@ -1206,8 +1289,8 @@
       this.analyser = context.createAnalyser();
       this.analyser.fftSize = 512;
       this.visualization = new Uint8Array(this.analyser.fftSize);
-      if (context.audioWorklet && typeof AudioWorkletNode === "function") {
-        await context.audioWorklet.addModule(this.workletUrl);
+      const worklet = Boolean(context.audioWorklet) && typeof AudioWorkletNode === "function" && await context.audioWorklet.addModule(this.workletUrl).then(() => true, () => false);
+      if (worklet) {
         this.node = new AudioWorkletNode(context, "stillwave", { numberOfInputs: 0, outputChannelCount: [2], processorOptions: { settings } });
         this.node.port.onmessage = (event) => {
           const data = event.data;
@@ -1266,7 +1349,7 @@
           this.since = 0;
           await this.build(this.context);
         } else this.send({ type: "settings", settings: this.settings });
-        await this.context.resume();
+        await Promise.race([this.context.resume(), wait(RESUME_MS)]);
         if (token !== this.generation) return;
         if (this.context.state !== "running") throw Error("Audio is blocked. Tap play again to allow sound.");
         this.send({ type: "playing", value: true });
@@ -1410,7 +1493,8 @@
       worker.postMessage({ type }, [channel.port2]);
     });
   }
-  function setupOffline({ button, status }) {
+  var complete = (report) => Boolean(report) && report.ready && Array.isArray(report.missing) && !report.missing.length && report.total >= 12;
+  function setupOffline({ button, status, onUpdate }) {
     if (!("serviceWorker" in navigator) || !window.isSecureContext) {
       status.textContent = "Offline saving needs HTTPS";
       button.disabled = true;
@@ -1421,30 +1505,25 @@
       if (!registration || !registration.active && !registration.installing) registration = await navigator.serviceWorker.register(new URL("./sw.js", document.baseURI), { scope: new URL("./", document.baseURI).pathname, updateViaCache: "none" });
       return await timeout(navigator.serviceWorker.ready, 15e3, "App saving is not ready. Connect to the internet and try again.");
     };
-    const wasControlled = Boolean(navigator.serviceWorker.controller);
-    prepare().then(async (ready) => {
-      if (wasControlled) {
-        const report = await ask(ready.active, "CHECK_OFFLINE");
-        if (report.ready && Array.isArray(report.missing) && !report.missing.length && report.total >= 12) {
-          status.textContent = "Ready offline";
-          button.textContent = "Check offline";
-        }
-      }
+    const ready = () => {
+      status.textContent = "Ready offline";
+      status.classList.remove("error");
+      button.textContent = "Check offline";
+    };
+    if (navigator.serviceWorker.controller) navigator.serviceWorker.addEventListener("controllerchange", () => onUpdate());
+    prepare().then(async (worker) => {
+      if (complete(await ask(worker.active, "CHECK_OFFLINE"))) ready();
     }).catch(() => {
       status.textContent = "Not saved for offline yet";
     });
     button.addEventListener("click", async () => {
-      var _a;
       button.disabled = true;
       status.textContent = "Saving…";
       status.classList.remove("error");
       try {
-        const ready = await prepare();
-        const report = await ask(ready.active, "SAVE_OFFLINE");
-        if (!report.ready || !Array.isArray(report.missing) || report.missing.length || report.total < 12) throw Error("Some app files are missing. Connect to the internet and try again.");
-        status.textContent = "Ready offline";
-        button.textContent = "Check offline";
-        if ((_a = navigator.storage) == null ? void 0 : _a.persist) navigator.storage.persist().catch(() => {
+        if (!complete(await ask((await prepare()).active, "SAVE_OFFLINE"))) throw Error("Some app files are missing. Connect to the internet and try again.");
+        ready();
+        if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {
         });
       } catch (error) {
         status.textContent = "Not ready offline: ".concat(error.message);
@@ -1501,6 +1580,15 @@
     constructor(canvas) {
       this.canvas = canvas;
       this.paint = canvas.getContext("2d");
+      this.colors = null;
+    }
+    /** Call after the theme changes; layer colours are otherwise read from CSS once, not on every frame. */
+    invalidateColors() {
+      this.colors = null;
+    }
+    layerColors() {
+      const css = getComputedStyle(document.documentElement), color = (name) => css.getPropertyValue(name).trim(), pad = color("--pad");
+      return [pad, pad, color("--mel"), color("--bass"), color("--beat")];
     }
     draw(notes, now, { level = 0, idle = false } = {}) {
       const paint = this.paint, canvas = this.canvas;
@@ -1514,8 +1602,7 @@
       }
       paint.setTransform(ratio, 0, 0, ratio, 0, 0);
       paint.clearRect(0, 0, w, h);
-      const css = getComputedStyle(document.documentElement), color = (name) => css.getPropertyValue(name).trim();
-      const colors = [color("--pad"), color("--pad"), color("--mel"), color("--bass"), color("--beat")];
+      const colors = this.colors || (this.colors = this.layerColors());
       const head = w * (idle ? 1 : 0.78), pxs = head / WINDOW, top = 56, bottom = h > 330 ? h - 168 : h * 0.52;
       const y = (midi) => bottom - (Math.max(LOW, Math.min(HIGH, midi)) - LOW) / (HIGH - LOW) * (bottom - top);
       for (let i = 0; i < notes.length; i++) {
@@ -1563,7 +1650,7 @@
     const $ = (id) => document.getElementById(id);
     const native = Boolean(window.NativeAudio);
     const engine = native ? new NativeEngine(window.NativeAudio) : new StillwaveEngine();
-    let settings = loadSettings(), state = { playing: false, elapsed: 0 }, busy = false, hasSession = false;
+    let settings = loadSettings(), presets = loadPresets(), state = { playing: false, elapsed: 0 }, busy = false, hasSession = false;
     const STYLE_INFO = {
       ambient: ["Ambient", "Slow pads and distant bells"],
       lofi: ["Lo-fi", "Warm keys, soft beat"],
@@ -1594,28 +1681,43 @@
       ["density", "i-density", "Activity"]
     ];
     const PULSE = [["intensity", "Depth", 0, 0.6, 0.01], ["rateHz", "Rate", 0.25, 32, 0.25]];
+    const BREATH_INFO = { off: ["Off", "A visual pacer on the score while sound plays."], calm: ["Calm", "In for 4, out for 6."], box: ["Box", "In 4, hold 4, out 4, hold 4."], 478: ["4-7-8", "In for 4, hold for 7, out for 8."] };
+    const BREATH_STEPS = { calm: [["In", 4, 0, 1], ["Out", 6, 1, 0]], box: [["In", 4, 0, 1], ["Hold", 4, 1, 1], ["Out", 4, 1, 0], ["Hold", 4, 0, 0]], 478: [["In", 4, 0, 1], ["Hold", 7, 1, 1], ["Out", 8, 1, 0]] };
+    Object.keys(BREATH_STEPS).forEach((key) => {
+      BREATH_STEPS[key].total = BREATH_STEPS[key].reduce((sum, step) => sum + step[1], 0);
+    });
+    const KEY_BUTTONS = { n: "newSound", s: "stopButton", m: "mixerButton", t: "timerButton", b: "presetsButton", "?": "infoButton" };
+    const KEY_VOLUME = { "+": 0.05, "=": 0.05, "-": -0.05 };
+    const KEY_RADIO = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1, Home: -Infinity, End: Infinity };
     const icon = (id) => '<svg aria-hidden="true"><use href="#'.concat(id, '"/></svg>');
-    const option = (value, label, current) => '<option value="'.concat(value, '"').concat(String(value) === String(current) ? " selected" : "", ">").concat(label, "</option>");
+    const option = (value, label) => '<option value="'.concat(value, '">').concat(label, "</option>");
+    const radio = (attribute, value, label) => '<button type="button" role="radio" data-'.concat(attribute, '="').concat(value, '">').concat(label, "</button>");
+    const setText = (el, text) => {
+      if (el.textContent !== text) el.textContent = text;
+    };
+    const describeSound = (sound) => "".concat(MODE_NAMES[sound.mode], " · ").concat(STYLE_INFO[sound.style][0]).concat(sound.ambience === "none" ? "" : " · ".concat(AIR_NAMES[sound.ambience]));
     $("styles").innerHTML = STYLES.map((style) => '<button type="button" role="radio" class="style" data-style="'.concat(style, '" title="').concat(STYLE_INFO[style][1], '">').concat(icon("s-" + style), "<span>").concat(STYLE_INFO[style][0], "</span></button>")).join("");
     $("airs").innerHTML = AMBIENCES.map((air) => '<button type="button" role="radio" class="air" data-air="'.concat(air, '">').concat(icon("a-" + air), "<span>").concat(AIR_NAMES[air], "</span></button>")).join("");
     $("durations").innerHTML = DURATIONS.map((d) => '<button type="button" role="radio" class="choice" data-duration="'.concat(d, '">').concat(d ? d + " min" : "No limit", "</button>")).join("");
+    $("fades").innerHTML = FADES.map((f) => radio("fade", f, f ? f < 60 ? f + " s" : f / 60 + " min" : "Off")).join("");
+    $("breaths").innerHTML = BREATHS.map((b) => radio("breath", b, BREATH_INFO[b][0])).join("");
     $("themes").innerHTML = THEMES.map((theme) => '<button type="button" role="radio" class="swatch" data-theme-choice="'.concat(theme, '" aria-label="').concat(THEME_NAMES[theme], ' theme"><i data-swatch="').concat(theme, '"></i><span>').concat(THEME_NAMES[theme], "</span></button>")).join("");
-    $("textScales").innerHTML = [[1, "A"], [1.15, "A+"], [1.3, "A++"]].map(([v, l]) => '<button type="button" role="radio" data-text-scale="'.concat(v, '">').concat(l, "</button>")).join("");
+    $("textScales").innerHTML = [[1, "A"], [1.15, "A+"], [1.3, "A++"]].map(([v, l]) => radio("text-scale", v, l)).join("");
     const slider = ([key, glyph, label, min = 0, max = 1, step = 0.01]) => '<label class="slider">'.concat(glyph ? icon(glyph) : "", '<span class="slider-label">').concat(label, '</span><input type="range" min="').concat(min, '" max="').concat(max, '" step="').concat(step, '" data-key="').concat(key, '" id="').concat(key, '"><output id="').concat(key, 'Value"></output></label>');
     $("sliders").innerHTML = MIX.map(slider).join("");
     $("pulseSliders").innerHTML = PULSE.map(([key, label, min, max, step]) => slider([key, "", label, min, max, step])).join("");
     $("synth").innerHTML = SYNTHS.map((s) => option(s, SYNTH_NAMES[s])).join("");
     $("key").innerHTML = option(-1, "Automatic") + KEYS.map((k, i) => option(i, k)).join("");
     $("scale").innerHTML = SCALES.map((s) => option(s, s === "auto" ? "Automatic" : s[0].toUpperCase() + s.slice(1))).join("");
-    const score = new Score($("score"));
+    const canvas = $("score"), score = new Score(canvas);
     const reducedMotion = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
-    let preview = new ComposerClock(settings), shadow = native ? new ComposerClock(settings) : null, shadowBase = 0, shadowAt = 0, frame = 0, lastDraw = 0;
+    let preview = new ComposerClock(settings), shadow = native ? new ComposerClock(settings) : null, shadowBase = 0, shadowAt = 0, frame = 0, lastDraw = 0, breathAt = 0, breathTimer = 0;
+    canvas.setAttribute("data-source", native ? "composer" : "engine");
     function motionAllowed() {
-      return settings.visualizer && settings.motionEnabled && state.playing && !document.hidden && !(reducedMotion && reducedMotion.matches);
+      return settings.motionEnabled && state.playing && !document.hidden && !(reducedMotion && reducedMotion.matches);
     }
     function drawScore() {
-      const canvas2 = $("score");
-      canvas2.hidden = !settings.visualizer;
+      canvas.hidden = !settings.visualizer;
       if (!settings.visualizer) return;
       if (!hasSession && !state.playing) {
         score.draw(preview.advance(WINDOW + 1), WINDOW, { idle: true });
@@ -1625,31 +1727,51 @@
         const now = shadowBase + (state.playing ? (performance.now() - shadowAt) / 1e3 : 0);
         score.draw(shadow.advance(now + 1), now);
       } else score.draw(engine.getNotes(), engine.now(), { level: engine.getLevel() });
-      canvas2.setAttribute("data-drawn", String(Date.now()));
+      canvas.setAttribute("data-drawn", String(Date.now()));
     }
-    const canvas = () => $("score");
-    function animate(time) {
-      frame = 0;
-      if (!motionAllowed()) {
-        canvas().setAttribute("data-running", "false");
+    function drawBreath() {
+      const steps = BREATH_STEPS[settings.breath], on = Boolean(steps) && state.playing;
+      $("breath").hidden = !on;
+      if (!on) {
+        breathAt = 0;
         return;
       }
+      const now = performance.now();
+      if (!breathAt) breathAt = now;
+      let at = (now - breathAt) / 1e3 % steps.total, i = 0;
+      while (i < steps.length - 1 && at >= steps[i][1]) at -= steps[i++][1];
+      const step = steps[i], lungs = step[2] + (step[3] - step[2]) * (1 - Math.cos(Math.PI * at / step[1])) / 2;
+      setText($("breathWord"), step[0]);
+      setText($("breathCount"), String(Math.max(1, Math.ceil(step[1] - at))));
+      $("breathRing").style.transform = "scale(".concat(motionAllowed() ? (0.5 + 0.5 * lungs).toFixed(3) : 1, ")");
+    }
+    function animate(time) {
+      frame = 0;
+      const moving = motionAllowed(), scoring = moving && settings.visualizer, breathing = moving && settings.breath !== "off";
+      if (!scoring && !breathing) return;
       if (time - lastDraw > 33) {
-        drawScore();
+        if (scoring) drawScore();
+        if (breathing) drawBreath();
         lastDraw = time;
       }
       frame = requestAnimationFrame(animate);
     }
     function syncMotion() {
-      const running = motionAllowed();
-      canvas().setAttribute("data-running", String(running));
-      canvas().setAttribute("data-source", native ? "composer" : "engine");
-      if (running && !frame) frame = requestAnimationFrame(animate);
-      if (!running) {
-        if (frame) cancelAnimationFrame(frame);
+      const moving = motionAllowed(), scoring = moving && settings.visualizer, animated = scoring || moving && settings.breath !== "off";
+      const counting = !animated && settings.breath !== "off" && state.playing && !document.hidden;
+      canvas.setAttribute("data-running", String(scoring));
+      if (animated && !frame) frame = requestAnimationFrame(animate);
+      if (!animated && frame) {
+        cancelAnimationFrame(frame);
         frame = 0;
-        drawScore();
       }
+      if (counting && !breathTimer) breathTimer = setInterval(drawBreath, 250);
+      if (!counting && breathTimer) {
+        clearInterval(breathTimer);
+        breathTimer = 0;
+      }
+      if (!scoring) drawScore();
+      drawBreath();
     }
     function announce(message, error) {
       $("status").textContent = message || "";
@@ -1660,11 +1782,36 @@
       $("storageStatus").textContent = saved ? "" : "Settings can’t be saved in this browser. Sound still works.";
       return saved;
     }
-    const pressed = (selector, attribute, value) => document.querySelectorAll(selector).forEach((el) => {
-      const on = el.getAttribute(attribute) === String(value);
-      el.setAttribute("aria-checked", String(on));
-      el.classList.toggle("on", on);
-    });
+    function pressed(selector, attribute, value) {
+      const items = document.querySelectorAll(selector);
+      let chosen = false;
+      for (let i = 0; i < items.length; i++) {
+        const on = items[i].getAttribute(attribute) === String(value);
+        chosen = chosen || on;
+        items[i].setAttribute("aria-checked", String(on));
+        items[i].classList.toggle("on", on);
+        items[i].tabIndex = on ? 0 : -1;
+      }
+      if (!chosen && items.length) items[0].tabIndex = 0;
+    }
+    function copyText(text) {
+      const legacy = () => {
+        const field = document.createElement("textarea");
+        field.value = text;
+        field.style.cssText = "position:fixed;left:-9999px;top:0";
+        (document.querySelector("dialog.sheet[open]") || document.body).appendChild(field);
+        field.select();
+        let copied = false;
+        try {
+          copied = document.execCommand("copy");
+        } catch (error) {
+          copied = false;
+        }
+        field.remove();
+        return copied;
+      };
+      return navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(text).then(() => true, legacy) : Promise.resolve(legacy());
+    }
     function applyTheme() {
       const root = document.documentElement;
       const dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
@@ -1672,6 +1819,7 @@
       root.style.setProperty("--text-scale", settings.textScale);
       const meta = document.querySelector('meta[name="theme-color"]');
       if (meta) meta.content = getComputedStyle(root).getPropertyValue("--bg").trim();
+      score.invalidateColors();
     }
     function render() {
       applyTheme();
@@ -1684,10 +1832,13 @@
       pressed("[data-style]", "data-style", settings.style);
       pressed("[data-air]", "data-air", settings.ambience);
       pressed("[data-duration]", "data-duration", settings.duration);
+      pressed("[data-fade]", "data-fade", settings.fadeOut);
+      pressed("[data-breath]", "data-breath", settings.breath);
       pressed("[data-theme-choice]", "data-theme-choice", settings.theme);
       pressed("[data-text-scale]", "data-text-scale", settings.textScale);
       $("timerLabel").textContent = settings.duration ? "".concat(settings.duration, " min") : "∞";
       $("total").textContent = settings.duration ? " / ".concat(formatTime(settings.duration * 60)) : "";
+      $("breathNote").textContent = BREATH_INFO[settings.breath][1];
       for (const [key] of MIX.concat(PULSE)) {
         const input = $(key);
         input.value = settings[key];
@@ -1696,6 +1847,7 @@
       }
       for (const key of ["synth", "key", "scale"]) $(key).value = String(settings[key]);
       if (document.activeElement !== $("seed")) $("seed").value = settings.seed;
+      if (document.activeElement !== $("customDuration")) $("customDuration").value = settings.duration || "";
       $("motionEnabled").checked = settings.motionEnabled;
       $("visualizer").checked = settings.visualizer;
       $("pulseNote").textContent = settings.intensity === 0 ? "Pulse is off." : settings.mode === "focus" && settings.rateHz === 16 ? "Gentle loudness pulses on the music at 16 Hz. Not binaural beats; works on speakers. 0% turns them off." : "Experimental independent modulation rate. Not binaural beats. 0% turns it off.";
@@ -1797,10 +1949,75 @@
         announce(error.message, true);
       }
     }
+    function newVariation() {
+      update({ seed: randomSeed() });
+      announce("A new variation.");
+    }
+    function renderPresets(message) {
+      const list = $("presetList");
+      list.textContent = "";
+      for (const preset of presets) {
+        const item = document.createElement("li"), apply = document.createElement("button"), remove = document.createElement("button"), name = document.createElement("b"), detail = document.createElement("span");
+        name.textContent = preset.name;
+        detail.textContent = "".concat(describeSound(preset.sound), " · ").concat(new ComposerClock(normalizeSettings(preset.sound)).describe());
+        apply.type = "button";
+        apply.className = "preset";
+        apply.setAttribute("data-preset", preset.name);
+        apply.appendChild(name);
+        apply.appendChild(detail);
+        remove.type = "button";
+        remove.className = "icon-btn";
+        remove.setAttribute("data-remove-preset", preset.name);
+        remove.setAttribute("aria-label", "Delete ".concat(preset.name));
+        remove.innerHTML = icon("i-trash");
+        item.appendChild(apply);
+        item.appendChild(remove);
+        list.appendChild(item);
+      }
+      $("presetName").placeholder = uniqueName(presets, describeSound(settings));
+      $("presetStatus").textContent = message || (presets.length ? "" : "Nothing saved yet. Name the current sound, or just press Save.");
+    }
+    function storePresets(next, message) {
+      presets = next;
+      renderPresets(savePresets(presets) ? message : "Saved sounds can’t be stored in this browser.");
+    }
+    $("presetForm").addEventListener("submit", (event) => {
+      event.preventDefault();
+      const field = $("presetName"), next = upsertPreset(presets, field.value.trim() ? field.value : field.placeholder, settings);
+      if (!next) {
+        $("presetStatus").textContent = "You can keep ".concat(MAX_PRESETS, " sounds. Delete one to save another.");
+        return;
+      }
+      field.value = "";
+      storePresets(next, "Saved “".concat(next[0].name, "”."));
+    });
+    $("presetList").addEventListener("click", (event) => {
+      const apply = event.target.closest("[data-preset]"), remove = event.target.closest("[data-remove-preset]");
+      if (apply) {
+        const name = apply.getAttribute("data-preset"), preset = presets.filter((p) => p.name === name)[0];
+        update(preset.sound);
+        closeSheet($("presetsSheet"));
+        announce("Loaded “".concat(name, "”."));
+      } else if (remove) {
+        const name = remove.getAttribute("data-remove-preset");
+        storePresets(presets.filter((p) => p.name !== name), "Deleted “".concat(name, "”."));
+      }
+    });
+    $("shareButton").addEventListener("click", () => copyText("".concat(location.href.split("#")[0], "#").concat(encodeSound(settings))).then((copied) => {
+      $("presetStatus").textContent = copied ? "Link copied. Opening it recreates this sound." : "Copy unavailable in this browser.";
+    }));
+    function adoptSharedSound() {
+      const sound = native ? null : decodeSound(location.hash);
+      if (!sound) return;
+      history.replaceState(null, "", location.pathname + location.search);
+      update(sound);
+      announce("Loaded a shared sound.");
+    }
     let opener = null;
     function openSheet(id) {
       const sheet = $(id);
       opener = document.activeElement;
+      if (id === "presetsSheet") renderPresets();
       if (typeof sheet.showModal === "function") {
         try {
           sheet.showModal();
@@ -1838,78 +2055,68 @@
       });
     });
     document.addEventListener("keydown", (event) => {
-      const open = document.querySelector("dialog.sheet[open]");
+      const target = event.target.closest ? event.target : document.body, open = document.querySelector("dialog.sheet[open]");
       if (open && event.key === "Escape") {
         event.preventDefault();
         closeSheet(open);
         return;
       }
-      if (!open && event.key === " " && !event.target.closest("input,select,textarea,button,summary")) {
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      const from = target.closest('[role="radio"]'), move = KEY_RADIO[event.key];
+      if (from && move !== void 0) {
+        const radios = Array.prototype.slice.call(from.closest('[role="radiogroup"]').querySelectorAll('[role="radio"]')), last = radios.length - 1;
+        const to = radios[move === -Infinity ? 0 : move === Infinity ? last : (radios.indexOf(from) + move + radios.length) % radios.length];
+        event.preventDefault();
+        to.focus();
+        to.click();
+        return;
+      }
+      if (open || target.closest("input,select,textarea")) return;
+      const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+      if (key === " " && !target.closest("button,summary")) {
         event.preventDefault();
         togglePlay();
+      } else if (KEY_BUTTONS[key]) {
+        event.preventDefault();
+        $(KEY_BUTTONS[key]).click();
+      } else if (KEY_VOLUME[key]) {
+        event.preventDefault();
+        update({ volume: Math.round((settings.volume + KEY_VOLUME[key]) * 100) / 100 });
+        announce("Volume ".concat(Math.round(settings.volume * 100), "%"));
       }
     });
     document.addEventListener("click", (event) => {
-      const el = event.target.closest("[data-mode],[data-style],[data-air],[data-duration],[data-theme-choice],[data-text-scale]");
+      const el = event.target.closest("[data-mode],[data-style],[data-air],[data-duration],[data-fade],[data-breath],[data-theme-choice],[data-text-scale]");
       if (!el) return;
       if (el.dataset.mode) {
         const mode = el.dataset.mode;
         update(Object.assign({ mode }, MODE_DEFAULTS[mode]));
       } else if (el.dataset.style) update({ style: el.dataset.style });
       else if (el.dataset.air) update({ ambience: el.dataset.air });
-      else if (el.dataset.duration !== void 0) {
-        update({ duration: Number(el.dataset.duration) });
-        closeSheet($("timerSheet"));
-      } else if (el.dataset.themeChoice) update({ theme: el.dataset.themeChoice }, false);
+      else if (el.dataset.duration !== void 0) update({ duration: Number(el.dataset.duration) });
+      else if (el.dataset.fade !== void 0) update({ fadeOut: Number(el.dataset.fade) });
+      else if (el.dataset.breath) update({ breath: el.dataset.breath }, false);
+      else if (el.dataset.themeChoice) update({ theme: el.dataset.themeChoice }, false);
       else if (el.dataset.textScale) update({ textScale: Number(el.dataset.textScale) }, false);
     });
     for (const [key] of MIX.concat(PULSE)) $(key).addEventListener("input", (event) => update({ [key]: Number(event.target.value) }));
     for (const key of ["synth", "key", "scale"]) $(key).addEventListener("change", (event) => update({ [key]: key === "key" ? Number(event.target.value) : event.target.value }));
     $("motionEnabled").addEventListener("change", (event) => update({ motionEnabled: event.target.checked }, false));
     $("visualizer").addEventListener("change", (event) => update({ visualizer: event.target.checked }, false));
-    $("seed").addEventListener("change", (event) => {
-      const seed = Number(event.target.value);
-      if (!Number.isSafeInteger(seed) || seed < 1) {
-        event.target.value = settings.seed;
-        announce("Use a positive whole number for the seed.", true);
-        return;
-      }
-      update({ seed });
+    for (const [id, key] of [["seed", "seed"], ["customDuration", "duration"]]) $(id).addEventListener("change", (event) => {
+      const input = event.target;
+      if (input.value === "") input.value = settings[key] || "";
+      else if (input.checkValidity()) update({ [key]: Number(input.value) });
+      else input.reportValidity();
     });
     $("playButton").addEventListener("click", togglePlay);
     $("stopButton").addEventListener("click", stop);
-    $("newSound").addEventListener("click", async () => {
-      const wasPlaying = state.playing;
-      busy = true;
-      try {
-        engine.stop();
-        hasSession = false;
-        state = engine.getState();
-        settings = normalizeSettings(Object.assign({}, settings, { seed: Math.floor(Math.random() * 2147483646) + 1 }));
-        persist();
-        resetScore();
-        render();
-        if (wasPlaying) {
-          if (native) await new Promise((r) => setTimeout(r, 120));
-          await engine.start(settings);
-          hasSession = true;
-          state = engine.getState();
-        }
-        announce("A new variation.");
-      } catch (error) {
-        announce(error.message, true);
-      }
-      busy = false;
-      render();
-    });
-    $("mixerButton").addEventListener("click", () => openSheet("mixerSheet"));
-    $("timerButton").addEventListener("click", () => openSheet("timerSheet"));
-    $("settingsButton").addEventListener("click", () => openSheet("settingsSheet"));
-    $("infoButton").addEventListener("click", () => openSheet("infoSheet"));
+    $("newSound").addEventListener("click", newVariation);
+    for (const [button, sheet] of [["mixerButton", "mixerSheet"], ["timerButton", "timerSheet"], ["presetsButton", "presetsSheet"], ["settingsButton", "settingsSheet"], ["infoButton", "infoSheet"]]) $(button).addEventListener("click", () => openSheet(sheet));
     $("resetSound").addEventListener("click", () => {
-      if (!window.confirm("Reset sound settings and stop? Your look stays the same.")) return;
+      if (!window.confirm("Reset sound settings and stop? Your look and saved sounds stay the same.")) return;
       stop();
-      const look = { theme: settings.theme, textScale: settings.textScale, motionEnabled: settings.motionEnabled, visualizer: settings.visualizer, seed: settings.seed };
+      const look = { theme: settings.theme, textScale: settings.textScale, motionEnabled: settings.motionEnabled, visualizer: settings.visualizer, breath: settings.breath, seed: settings.seed };
       settings = normalizeSettings(look);
       persist();
       resetScore();
@@ -1917,29 +2124,9 @@
       announce("Sound settings reset.");
     });
     $("resetUI").addEventListener("click", () => update({ theme: "auto", textScale: 1, motionEnabled: true, visualizer: true }, false));
-    document.querySelectorAll(".copy-source").forEach((button) => button.addEventListener("click", () => {
-      const url = button.parentElement.querySelector(".source-url").textContent.trim();
-      const done = (copied) => {
-        $("copyStatus").textContent = copied ? "Source ".concat(button.dataset.source, " copied. Open it in a browser.") : "Copy unavailable. Select the address to copy it.";
-      };
-      const fallback = () => {
-        const field = document.createElement("textarea");
-        field.value = url;
-        field.style.cssText = "position:fixed;left:-9999px;top:0";
-        document.body.appendChild(field);
-        field.select();
-        let ok = false;
-        try {
-          ok = document.execCommand("copy");
-        } catch (error) {
-          ok = false;
-        }
-        field.remove();
-        done(ok);
-      };
-      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(url).then(() => done(true), fallback);
-      else fallback();
-    }));
+    document.querySelectorAll(".copy-source").forEach((button) => button.addEventListener("click", () => copyText(button.parentElement.querySelector(".source-url").textContent.trim()).then((copied) => {
+      $("copyStatus").textContent = copied ? "Source ".concat(button.dataset.source, " copied. Open it in a browser.") : "Copy unavailable. Select the address to copy it.";
+    })));
     let installEvent = null;
     window.addEventListener("beforeinstallprompt", (event) => {
       event.preventDefault();
@@ -1977,9 +2164,17 @@
     if (native) {
       $("offlineStatus").textContent = "Built in · works offline";
       $("offlineButton").hidden = true;
+      $("shareRow").hidden = true;
+      $("shareFact").hidden = true;
       $("exportButton").disabled = true;
       $("exportStatus").textContent = "Recording export is available in the web version.";
-    } else setupOffline({ button: $("offlineButton"), status: $("offlineStatus") });
+    } else {
+      setupOffline({ button: $("offlineButton"), status: $("offlineStatus"), onUpdate() {
+        $("updateButton").hidden = false;
+      } });
+      $("updateButton").addEventListener("click", () => location.reload());
+      window.addEventListener("hashchange", adoptSharedSound);
+    }
     if (window.matchMedia) {
       const scheme = window.matchMedia("(prefers-color-scheme: dark)"), onScheme = () => render();
       if (scheme.addEventListener) scheme.addEventListener("change", onScheme);
@@ -1996,6 +2191,7 @@
     });
     render();
     persist();
+    adoptSharedSound();
     readState();
     setInterval(readState, native ? 1e3 : 500);
     window.__stillwaveReady = true;

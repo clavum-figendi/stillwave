@@ -10,6 +10,21 @@ public final class CoreTests {
         checks++;
         if (!condition) throw new AssertionError(message);
     }
+    /** A one-minute session fades over its last 15 played seconds to exact silence; paused frames do not count. */
+    static void sessionFade() {
+        int sr = 44100;
+        SignalGenerator timed = new SignalGenerator(sr, Settings.from(Map.of("seed", 42, "duration", 1, "fadeOut", 15, "ambience", "pink", "ambienceVolume", 1)));
+        float[] second = new float[sr * 2];
+        double[] level = new double[62];
+        timed.setPlaying(true);
+        for (int i = 0; i < 62; i++) {
+            if (i == 20) { timed.setPlaying(false); timed.render(second, sr); check(timed.isSilent(), "pause reaches silence"); timed.setPlaying(true); }
+            timed.render(second, sr);
+            for (float sample : second) level[i] += sample * sample;
+        }
+        check(level[40] > 1 && level[50] < level[40] * .7 && level[58] < level[50] * .2 && level[58] > 0, "session fades gradually");
+        check(level[59] > 0 && level[60] == 0 && level[61] == 0, "pause does not shorten the session and its end is exact silence");
+    }
     public static void main(String[] args) {
         ExpansionTests.main(args);
         Settings defaults = Settings.from(Map.of());
@@ -22,7 +37,7 @@ public final class CoreTests {
         invalid.put("intensity", -2);
         invalid.put("rate", Double.NaN);
         invalid.put("ambienceVolume", Double.POSITIVE_INFINITY);
-        invalid.put("duration", 17);
+        invalid.put("duration", 17.5);
         invalid.put("seed", -1);
         invalid.put("style", "unknown");
         invalid.put("mode", "<script>");
@@ -38,6 +53,10 @@ public final class CoreTests {
         check(bounded.mode.equals("focus"), "unknown mode defaults");
         check(bounded.ambience.equals("none"), "unknown ambience defaults");
         check(Settings.from(Map.of("rate", 0)).rate == .25, "minimum rate");
+        check(Settings.from(Map.of("duration", 7)).duration == 7 && Settings.from(Map.of("duration", 0)).duration == 0, "custom and unlimited timers");
+        check(defaults.fadeOut == 15 && Settings.from(Map.of("fadeOut", 300)).fadeOut == 300 && Settings.from(Map.of("fadeOut", 20)).fadeOut == 15, "fade-out choices");
+        check(Integer.valueOf(60).equals(Settings.from(Settings.from(Map.of("fadeOut", 60)).toMap()).toMap().get("fadeOut")), "fade-out survives partial updates");
+        sessionFade();
         check(Settings.from(Map.of("rate", 100)).rate == 32, "maximum rate");
         check(Settings.from(Map.of("mode", "sleep")).rate == 1, "sleep rate default");
         check(Settings.from(Map.of("duration", 0)).duration == 0, "unlimited duration");
@@ -81,7 +100,7 @@ public final class CoreTests {
         check(Settings.from(Map.of("rateHz", 7)).rate == 7, "web rateHz alias");
         check(Settings.from(Map.of("seed", 9_007_199_254_740_991L)).seed == 9_007_199_254_740_991L, "safe JS integer seed");
         check(Settings.from(Map.of("duration", -1)).duration == 25, "negative timer must not become unlimited");
-        check(Settings.from(Map.of("duration", 100)).duration == 25, "unsupported long timer rejected");
+        check(Settings.from(Map.of("duration", Settings.MAX_DURATION + 1)).duration == 25, "unsupported long timer rejected");
         check(defaults.intensity == .22 && defaults.ambienceVolume == .3 && defaults.synth.equals("auto"), "shared web defaults");
         check(Settings.from(Map.of("mode", "relax")).style.equals("piano") && Settings.from(Map.of("mode", "meditate")).style.equals("drift"), "shared mode palettes");
         check(Settings.from(Map.of("mode", "sleep")).style.equals("deep"), "shared sleep palette default");

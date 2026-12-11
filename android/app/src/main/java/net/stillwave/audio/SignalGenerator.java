@@ -25,11 +25,11 @@ public final class SignalGenerator implements Composer.Sink {
     private Composer composer;
     private Settings settings, pending;
     private int head, count, dWrite, preIdx, dSize, preLen;
-    private long frames, barStart;
+    private long frames, barStart, played;
     private double sinkBar, sinkSpb;
     private boolean playing;
     private double envelope, volume, intensity, rate, music, bass, melody, beat, space, stereo, ambienceVolume, tone, tape, vinyl, delayMix, size, dTime;
-    private double amPhase, wow, flutter, lp1L, lp1R, lp2L, lp2R, brown, slow, mid, fast, crackle, drip, ambL, ambR, pop, limit = 1;
+    private double amPhase, wow, flutter, lp1L, lp1R, lp2L, lp2R, brown, slow, mid, fast, crackle, drip, ambL, ambR, pop, limit = 1, session = 1;
 
     public SignalGenerator(int sampleRate, Settings settings) {
         if (sampleRate != 44100 && sampleRate != 48000) throw new IllegalArgumentException("Unsupported sample rate");
@@ -119,6 +119,8 @@ public final class SignalGenerator implements Composer.Sink {
         int texture = index(s.ambience);
         boolean allMuted = s.musicVolume == 0 && s.bassVolume == 0 && s.melodyVolume == 0 && s.beatVolume == 0 && (texture < 0 || s.ambienceVolume == 0);
         double targetVolume = allMuted ? 0 : s.volume, toneGoal = toneTarget();
+        // A timed session fades out over its last fadeOut seconds, counted in frames actually played (pauses excluded).
+        double end = s.duration * 60 * sr, fade = Math.min(end, s.fadeOut * sr);
         composeUntil(frames + frameCount + Math.round(sr * .1));
         Style st = composer.style;
         for (int n = 0; n < frameCount; n++, frames++) {
@@ -135,6 +137,9 @@ public final class SignalGenerator implements Composer.Sink {
             for (int i = 0; i < textures.length; i++) textures[i] += ((i == texture ? 1 : 0) - textures[i]) * smooth;
             if ((frames & 1023) == 0) updateReverb();
             envelope = playing ? Math.min(1, envelope + 1 / (sr * .4)) : Math.max(0, envelope - 1 / (sr * .18));
+            if (playing) played++;
+            double remaining = end - played, ending = remaining > 0 ? remaining / fade : 0;
+            session = rampTo(session, fade > 0 && remaining < fade ? ending * ending : 1);
 
             wow += .45 / sr; if (wow >= 1) wow -= 1;
             flutter += 6.1 / sr; if (flutter >= 1) flutter -= 1;
@@ -222,7 +227,7 @@ public final class SignalGenerator implements Composer.Sink {
             left = middle + side; right = middle - side;
             double peak = Math.max(Math.abs(left), Math.abs(right));
             limit = peak * limit > .7 ? .7 / peak : Math.min(1, limit + .00002);
-            double gain = volume * envelope * .9;
+            double gain = volume * envelope * session * .9;
             output[n * 2] = gain == 0 ? 0 : (float) (Math.tanh(left * limit) * gain);
             output[n * 2 + 1] = gain == 0 ? 0 : (float) (Math.tanh(right * limit) * gain);
         }

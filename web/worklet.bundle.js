@@ -740,6 +740,8 @@
       this.voiceSeed = new Rng((settings.seed ^ 625341585) >>> 0);
       this.playing = false;
       this.envelope = 0;
+      this.played = 0;
+      this.session = 1;
       this.volume = settings.volume;
       this.intensity = settings.intensity;
       this.rate = settings.rateHz;
@@ -913,6 +915,7 @@
       const texture = AMBIENCES.indexOf(s.ambience);
       const allMuted = s.musicVolume === 0 && s.bassVolume === 0 && s.melodyVolume === 0 && s.beatVolume === 0 && (texture < 0 || s.ambienceVolume === 0);
       const targetVolume = allMuted ? 0 : s.volume, toneTarget = this.toneTarget();
+      const limit = s.duration * 60 * sr, fade = Math.min(limit, s.fadeOut * sr);
       this.composeUntil(this.frames + frameCount + Math.round(sr * 0.1));
       const st = this.composer.style;
       for (let n = 0; n < frameCount; n++, this.frames++) {
@@ -940,6 +943,9 @@
         for (let i = 0; i < this.textures.length; i++) this.textures[i] += ((i === texture ? 1 : 0) - this.textures[i]) * this.smooth;
         if ((this.frames & 1023) === 0) this.updateReverb();
         this.envelope = this.playing ? Math.min(1, this.envelope + 1 / (sr * 0.4)) : Math.max(0, this.envelope - 1 / (sr * 0.18));
+        if (this.playing) this.played++;
+        const remaining = limit - this.played, ending = remaining > 0 ? remaining / fade : 0;
+        this.session = this.rampTo(this.session, fade > 0 && remaining < fade ? ending * ending : 1);
         this.wow += 0.45 / sr;
         if (this.wow >= 1) this.wow -= 1;
         this.flutter += 6.1 / sr;
@@ -1057,7 +1063,7 @@
         R0 = midS - side;
         const peak = Math.max(Math.abs(L0), Math.abs(R0));
         this.limit = peak * this.limit > 0.7 ? 0.7 / peak : Math.min(1, this.limit + 2e-5);
-        const gain = this.volume * this.envelope * 0.9;
+        const gain = this.volume * this.envelope * this.session * 0.9;
         const outL = gain === 0 ? 0 : Math.tanh(L0 * this.limit) * gain, outR = gain === 0 ? 0 : Math.tanh(R0 * this.limit) * gain;
         if (right) {
           left[n] = outL;

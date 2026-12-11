@@ -14,7 +14,8 @@ public final class Settings {
     public final String mode, style, ambience, synth, scale;
     public final double volume, intensity, rate, ambienceVolume;
     public final double brightness, space, stereo, density, musicVolume, bassVolume, melodyVolume, beatVolume;
-    public final int duration, key;
+    public static final int MAX_DURATION = 720;
+    public final int duration, fadeOut, key;
     public final long seed;
 
     private Settings(Map<String, ?> values) {
@@ -41,7 +42,9 @@ public final class Settings {
         rate = number(values.containsKey("rateHz") ? values.get("rateHz") : values.get("rate"), defaultRate, .25, 32);
         ambienceVolume = number(values.get("ambienceVolume"), .3, 0, 1);
         double minutes = number(values.get("duration"), 25, -Double.MAX_VALUE, Double.MAX_VALUE);
-        duration = minutes == 0 || minutes == 15 || minutes == 25 || minutes == 45 || minutes == 60 || minutes == 90 ? (int) minutes : 25;
+        duration = minutes >= 0 && minutes <= MAX_DURATION && minutes == Math.rint(minutes) ? (int) minutes : 25;
+        double fade = number(values.get("fadeOut"), 15, -Double.MAX_VALUE, Double.MAX_VALUE);
+        fadeOut = fade == 0 || fade == 15 || fade == 60 || fade == 300 ? (int) fade : 15;
         double rawSeed = number(values.get("seed"), 73129, -Double.MAX_VALUE, Double.MAX_VALUE);
         seed = rawSeed >= 1 && rawSeed <= 9_007_199_254_740_991L && rawSeed == Math.rint(rawSeed) ? (long) rawSeed : 73129;
     }
@@ -63,7 +66,7 @@ public final class Settings {
         Map<String, Object> values = new HashMap<>();
         values.put("mode", mode); values.put("style", style); values.put("ambience", ambience); values.put("scale", scale); values.put("key", key);
         values.put("volume", volume); values.put("intensity", intensity); values.put("rate", rate);
-        values.put("ambienceVolume", ambienceVolume); values.put("duration", duration); values.put("seed", seed);
+        values.put("ambienceVolume", ambienceVolume); values.put("duration", duration); values.put("fadeOut", fadeOut); values.put("seed", seed);
         values.put("synth", synth); values.put("brightness", brightness); values.put("space", space);
         values.put("stereo", stereo); values.put("density", density); values.put("musicVolume", musicVolume);
         values.put("bassVolume", bassVolume); values.put("melodyVolume", melodyVolume); values.put("beatVolume", beatVolume);

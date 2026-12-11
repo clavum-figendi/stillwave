@@ -6,8 +6,7 @@ streaming, analytics, external fonts or paid generation APIs.
 
 ## Get Stillwave
 
-- **Android:** 2.0.0 builds from this source; the latest signed APK is [1.1.0](https://github.com/clavum-figendi/stillwave/releases/tag/v1.1.0).
-- **Android:** 2.0.0 builds from this source; the last signed release is 1.1.0, signed APK in the [release](https://github.com/clavum-figendi/stillwave/releases/tag/v1.1.0).
+- **Android:** 2.1.0 builds from this source; the latest signed APK is [1.1.0](https://github.com/clavum-figendi/stillwave/releases/tag/v1.1.0).
 - **Runtime evidence:** [Android 8, 10 and 15 emulator run](https://github.com/clavum-figendi/stillwave/actions/runs/43152424725),
   including cold offline start, UI controls, notification transport and screen-off
   native playback. Physical-device/OEM battery behavior is not yet measured.
@@ -16,6 +15,27 @@ The Android update uses the same package and signing identity as the 1.0.0 test
 build and 1.0.1 release. Install it over either to retain local app data.
 The emulator matrix tests debug APKs of the same production source; the signed
 release is independently verified for signature, permissions and bundled assets.
+
+## What's new in 2.1
+
+- **Saved sounds.** Keep up to 24 named sounds (mode, style, atmosphere, mix, pulse and seed) on the
+  device and recall them in one tap. On the web, **Copy link** puts the same sound in a URL fragment;
+  opening it recreates the sound. Links carry no personal data and are validated like stored settings.
+- **Sessions.** Any length from 1 to 720 minutes, and a real fade-out (off, 15 s, 1 min or 5 min)
+  rendered by the engine itself, so it also works with the screen off on Android. Pauses do not
+  count towards the session.
+- **Breathing guide.** An optional pacer on the score (calm 4·6, box 4·4·4·4 or 4-7-8). With
+  reduced motion it counts as text beside a still ring. It is a visual aid, not a treatment.
+- **New variation keeps your session.** A new seed takes over at the next bar instead of
+  restarting playback and the timer.
+- **Keyboard.** Space, S, N, +/−, M, T, B and ? shortcuts; arrow keys, Home and End move within
+  every radio group, which now has a single tab stop.
+- **Offline.** Readiness is verified and shown automatically after the first visit, and a running
+  page offers a reload when a newer version has taken over.
+- **Fixes.** Playback falls back to the ScriptProcessor host when the worklet module cannot load;
+  a blocked `AudioContext.resume()` no longer leaves the transport stuck; invalid seed and timer
+  entries are explained beside the field instead of behind the sheet; the clipboard fallback works
+  inside sheets; the score no longer re-reads theme colours on every frame.
 
 ## What's new in 2.0
 
@@ -52,8 +72,8 @@ band-limited experimental stimuli are **not** reproduced by this app.
 
 ## Offline use
 
-- **Web:** open the hosted app online once, use the offline-save/check control and
-  wait for **Ready offline**. Keep the site data. Subsequent visits and music
+- **Web:** open the hosted app online once and wait for **Ready offline** in
+  Settings › Advanced (the same control re-checks or repairs the saved copy). Keep the site data. Subsequent visits and music
   generation work without a connection. Browser/OS storage eviction or clearing
   site data removes the cache; installation alone is not a permanent guarantee.
 - **Android:** install the signed APK. All UI and synthesis code is bundled, so
@@ -84,8 +104,8 @@ python tests/browser_test.py
 sh android/run-core-tests.sh
 ```
 
-Code map: `web/js/engine/composer.js` decides what to play, `web/js/engine/synth.js`
-renders it; their Java twins are `android/.../audio/Composer.java`, `Voice.java`,
+Code map: `web/js/presets.js` holds saved sounds and share links; `web/js/engine/composer.js`
+decides what to play, `web/js/engine/synth.js` renders it; their Java twins are `android/.../audio/Composer.java`, `Voice.java`,
 `Svf.java`, `Rng.java` and `SignalGenerator.java`. Change both sides together; the
 parity test fails otherwise.
 

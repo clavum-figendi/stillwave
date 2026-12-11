@@ -103,3 +103,23 @@ test('real-time headroom: one minute renders well under a minute', () => {
   render({style: 'glass'}, 20, 44100);
   assert.ok(performance.now() - started < 10000);
 });
+
+test('a timed session fades to exact silence over its last played seconds; pauses and untimed sessions are unaffected', () => {
+  const sound = {duration: 1, ambience: 'pink', ambienceVolume: 1}, second = SR * 2;
+  const energy = (signal, at) => signal.subarray(at * second, (at + 1) * second).reduce((sum, x) => sum + x * x, 0);
+  const faded = render({...sound, fadeOut: 15}, 62), abrupt = render({...sound, fadeOut: 0}, 62), endless = render({...sound, duration: 0, fadeOut: 15}, 62);
+  assert.deepEqual(faded.subarray(0, 44 * second), abrupt.subarray(0, 44 * second), 'identical before the fade');
+  assert.deepEqual(abrupt, endless, 'no fade without a timer or with fade-out off');
+  assert.ok(energy(faded, 40) > 1 && energy(faded, 50) < energy(faded, 40) * .7 && energy(faded, 58) < energy(faded, 50) * .2 && energy(faded, 59) > 0, 'gradual');
+  assert.equal(energy(faded, 60) + energy(faded, 61), 0, 'silent once time is up');
+  let step = 0; for (let i = 45 * second + 2; i < 60 * second; i++) step = Math.max(step, Math.abs(faded[i] - faded[i - 2]) - Math.abs(abrupt[i] - abrupt[i - 2]));
+  assert.ok(step < 1e-3, `fade adds no discontinuity (${step})`);
+  const r = new Renderer(SR, normalizeSettings({seed: 42, ...sound, fadeOut: 15})), block = new Float32Array(second);
+  r.setPlaying(true); for (let i = 0; i < 30; i++) r.render(block, null, SR);
+  r.setPlaying(false); for (let i = 0; i < 5; i++) r.render(block, null, SR);
+  r.setPlaying(true); for (let i = 0; i < 29; i++) r.render(block, null, SR);
+  r.render(block, null, SR); assert.ok(block.some(x => x !== 0), 'paused time does not count towards the session');
+  r.render(block, null, SR); assert.ok(block.every(x => x === 0));
+  r.setSettings(normalizeSettings({seed: 42, ...sound, duration: 2, fadeOut: 15})); r.render(block, null, SR);
+  assert.ok(block.some(x => x !== 0) && Math.abs(block[0]) < 1e-3, 'extending the timer ramps the sound back in');
+});

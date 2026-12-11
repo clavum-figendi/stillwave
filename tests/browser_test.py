@@ -27,6 +27,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.server.saw_blocked_icon.set()
             self.send_error(503, 'Simulated transient install failure')
             return
+        if self.path.endswith('/sw.js') and getattr(self.server, 'next_release', False):
+            body = (ROOT / 'web' / 'sw.js').read_bytes().replace(b'}v2.', b'}next-v2.')
+            self.send_response(200); self.send_header('Content-Type', 'text/javascript'); self.send_header('Content-Length', str(len(body))); self.end_headers()
+            self.wfile.write(body)
+            return
         super().do_GET()
 
     def translate_path(self, path):
@@ -113,6 +118,7 @@ class BrowserTests(unittest.TestCase):
         self.page.get_by_role('radio', name='Ocean').click()
         self.page.get_by_role('button', name='Session length').click()
         self.page.get_by_role('radio', name='No limit').click()
+        self.page.keyboard.press('Escape')
         self.page.get_by_role('button', name='Mix', exact=True).click()
         self.page.locator('#beatVolume').fill('0')
         self.page.keyboard.press('Escape')
@@ -243,7 +249,9 @@ class BrowserTests(unittest.TestCase):
         result = self.page.evaluate('''async()=>{
           const {StillwaveEngine}=await import('./audio.js');const e=new StillwaveEngine();e.workletUrl='../worklet.bundle.js';
           await e.start({seed:1234,duration:15});const context=e.context;e.elapsed=899.8;
-          await new Promise(r=>setTimeout(r,900));
+          // Expiry follows the audio clock; close completes asynchronously after the fade.
+          const deadline=performance.now()+10000;
+          while(context.state!=='closed'&&performance.now()<deadline) await new Promise(r=>setTimeout(r,50));
           return {state:e.getState(),timer:e.timer,context:context.state};
         }''')
         self.assertEqual(result['state']['elapsed'], 0); self.assertFalse(result['state']['playing'])
@@ -268,6 +276,165 @@ class BrowserTests(unittest.TestCase):
         self.page.emulate_media(reduced_motion='reduce')
         self.page.wait_for_function("document.getElementById('score').dataset.running === 'false'")
         self.page.get_by_role('button', name='Stop', exact=True).click()
+
+    def stored(self, key='stillwave.settings.v1'):
+        return self.page.evaluate('key=>JSON.parse(localStorage.getItem(key))', key)
+
+    def test_new_variation_changes_the_seed_without_restarting_the_session(self):
+        self.open()
+        self.play()
+        self.page.wait_for_function("document.getElementById('elapsed').textContent >= '00:02'", timeout=8000)
+        seed = self.stored()['seed']
+        self.page.get_by_role('button', name='New variation').click()
+        self.assertNotEqual(self.stored()['seed'], seed)
+        self.assertEqual(self.page.locator('#status').inner_text(), 'A new variation.')
+        self.page.wait_for_timeout(700)
+        self.assertTrue(self.page.get_by_role('button', name='Pause', exact=True).is_visible())
+        self.assertGreaterEqual(self.page.locator('#elapsed').inner_text(), '00:02')
+        notes = self.page.evaluate("new Promise(r=>setTimeout(()=>r(document.getElementById('score').dataset.drawn),600))")
+        self.assertTrue(notes)
+        self.page.get_by_role('button', name='Stop', exact=True).click()
+        self.assertEqual(self.errors, [])
+
+    def test_saved_sounds_persist_apply_delete_and_never_render_names_as_markup(self):
+        self.open()
+        self.page.get_by_role('radio', name='Kalimba').click(); self.page.get_by_role('radio', name='Rain').click()
+        saved = self.page.get_by_role('button', name='Saved sounds', exact=True)
+        saved.click()
+        self.assertIn('Nothing saved yet', self.page.locator('#presetStatus').inner_text())
+        self.page.locator('#presetSave').click()
+        self.page.locator('#presetSave').click()
+        self.page.locator('#presetName').fill('  <img src=x onerror="pwned=1">  Eve  ')
+        self.page.keyboard.press('Enter')
+        hostile = '<img src=x onerror="pwned=1"> Eve'
+        self.assertEqual(self.page.locator('#presetList b').all_inner_texts(), [hostile, 'Focus · Kalimba · Rain 2', 'Focus · Kalimba · Rain'])
+        self.assertEqual(self.page.locator('#presetList img').count(), 0)
+        seed = self.stored()['seed']
+        self.page.keyboard.press('Escape')
+        self.page.get_by_role('radio', name='Sleep').click(); self.page.get_by_role('button', name='New variation').click()
+        self.assertEqual(self.page.locator('#title').inner_text(), 'Deep')
+        self.page.reload(); self.page.wait_for_function('window.__stillwaveReady === true')
+        self.page.get_by_role('button', name='Saved sounds', exact=True).click()
+        self.page.locator('#presetList .preset').first.click()
+        self.assertFalse(self.page.locator('#presetsSheet').is_visible())
+        now = self.stored()
+        self.assertEqual([now['mode'], now['style'], now['ambience'], now['seed']], ['focus', 'kalimba', 'rain', seed])
+        self.assertIn('Eve”', self.page.locator('#status').inner_text())
+        self.page.get_by_role('button', name='Saved sounds', exact=True).click()
+        self.page.get_by_role('button', name='Delete Focus · Kalimba · Rain 2').click()
+        self.assertEqual([p['name'] for p in self.stored('stillwave.presets.v1')], [hostile, 'Focus · Kalimba · Rain'])
+        self.assertIsNone(self.page.evaluate('window.pwned||null'))
+        self.assertEqual(self.errors, [])
+
+    def test_share_link_recreates_the_sound_and_hostile_links_are_sanitized(self):
+        self.context.grant_permissions(['clipboard-read', 'clipboard-write'])
+        self.open()
+        self.page.get_by_role('radio', name='Relax').click(); self.page.get_by_role('radio', name='Tape').click(); self.page.get_by_role('radio', name='Fire').click()
+        self.page.get_by_role('button', name='Mix', exact=True).click(); self.page.locator('#bassVolume').fill('0.2'); self.page.keyboard.press('Escape')
+        self.page.get_by_role('button', name='Saved sounds', exact=True).click()
+        self.page.locator('#shareButton').click()
+        self.page.wait_for_function("document.getElementById('presetStatus').textContent.startsWith('Link copied')")
+        link = self.page.evaluate('navigator.clipboard.readText()')
+        self.assertTrue(link.startswith(self.url + '#mode=relax&style=tape'))
+        sent = self.stored()
+        other = self.browser.new_context(); page = other.new_page()
+        try:
+            page.goto(link); page.wait_for_function('window.__stillwaveReady === true')
+            got = page.evaluate("JSON.parse(localStorage.getItem('stillwave.settings.v1'))")
+            for key in ['mode', 'style', 'ambience', 'bassVolume', 'seed', 'rateHz', 'intensity']:
+                self.assertEqual(got[key], sent[key], key)
+            self.assertEqual(page.evaluate('location.hash'), '')
+            self.assertEqual(page.locator('#status').inner_text(), 'Loaded a shared sound.')
+            page.evaluate("location.hash='style=%3Cimg%3E&mode=sleep&seed=nope&volume=1&theme=dusk&bassVolume=99&key=%E0%A4%A'")
+            page.wait_for_function("document.getElementById('title').textContent === 'Deep'")
+            got = page.evaluate("JSON.parse(localStorage.getItem('stillwave.settings.v1'))")
+            self.assertEqual([got['mode'], got['style'], got['bassVolume'], got['theme'], got['key']], ['sleep', 'deep', 1, 'auto', -1])
+            self.assertNotEqual(got['volume'], 1)
+            self.assertGreater(got['seed'], 0)
+        finally:
+            other.close()
+        self.assertEqual(self.errors, [])
+
+    def test_session_sheet_sets_custom_timer_fade_out_and_breathing_guide(self):
+        self.open()
+        self.page.get_by_role('button', name='Session length').click()
+        self.page.locator('#customDuration').fill('7'); self.page.keyboard.press('Tab')
+        self.assertEqual(self.page.locator('#timerLabel').inner_text(), '7 min')
+        self.assertEqual(self.page.locator('#total').inner_text().strip(), '/ 07:00')
+        self.page.locator('#customDuration').fill('0'); self.page.keyboard.press('Tab')
+        self.page.locator('#customDuration').fill('2.5'); self.page.keyboard.press('Tab')
+        self.page.locator('[data-fade="60"]').click(); self.page.locator('[data-breath="box"]').click()
+        now = self.stored()
+        self.assertEqual([now['duration'], now['fadeOut'], now['breath']], [7, 60, 'box'])
+        self.assertFalse(self.page.locator('#breath').is_visible())
+        self.page.keyboard.press('Escape')
+        self.play()
+        self.page.locator('#breath').wait_for(state='visible')
+        self.assertEqual(self.page.locator('#breathWord').inner_text(), 'In')
+        first = self.page.evaluate("document.getElementById('breathRing').style.transform")
+        self.page.wait_for_function("document.getElementById('breathRing').style.transform !== %s" % json.dumps(first))
+        self.page.wait_for_function("document.getElementById('breathWord').textContent === 'Hold'", timeout=6000)
+        self.page.emulate_media(reduced_motion='reduce')
+        self.page.wait_for_function("document.getElementById('breathRing').style.transform === 'scale(1)'")
+        self.page.wait_for_function("document.getElementById('breathWord').textContent === 'Out'", timeout=6000)
+        self.page.get_by_role('button', name='Stop', exact=True).click()
+        self.assertFalse(self.page.locator('#breath').is_visible())
+        self.assertEqual(self.errors, [])
+
+    def test_keyboard_shortcuts_and_arrow_keys_in_radio_groups(self):
+        self.open()
+        volume = self.stored()['volume']
+        self.page.evaluate('document.activeElement.blur()')
+        self.page.keyboard.press('+'); self.page.keyboard.press('+'); self.page.keyboard.press('-')
+        self.assertAlmostEqual(self.stored()['volume'], volume + .05)
+        seed = self.stored()['seed']
+        self.page.keyboard.press('n')
+        self.assertNotEqual(self.stored()['seed'], seed)
+        for key, sheet in [['m', 'mixerSheet'], ['t', 'timerSheet'], ['b', 'presetsSheet'], ['?', 'infoSheet']]:
+            self.page.keyboard.press(key)
+            self.assertTrue(self.page.locator('#' + sheet).is_visible(), key)
+            self.page.keyboard.press('n')
+            self.page.keyboard.press('Escape')
+            self.assertFalse(self.page.locator('#' + sheet).is_visible(), key)
+        self.assertEqual(self.page.evaluate("Array.from(document.querySelectorAll('.modes [role=radio]')).map(e=>e.tabIndex)"), [0, -1, -1, -1])
+        self.page.get_by_role('radio', name='Focus').focus()
+        self.page.keyboard.press('ArrowRight')
+        self.assertEqual(self.page.evaluate('document.activeElement.dataset.mode'), 'relax')
+        self.assertEqual(self.stored()['mode'], 'relax')
+        self.page.keyboard.press('ArrowLeft'); self.page.keyboard.press('ArrowLeft')
+        self.assertEqual(self.stored()['mode'], 'meditate')
+        self.page.keyboard.press('Home')
+        self.assertEqual(self.stored()['mode'], 'focus')
+        self.page.keyboard.press('Space')
+        self.page.keyboard.press('s')
+        self.assertEqual(self.page.locator('#playButton').get_attribute('aria-label'), 'Play')
+        self.assertEqual(self.errors, [])
+
+    def test_offline_readiness_is_verified_automatically_and_a_new_release_offers_a_reload(self):
+        self.open()
+        self.page.wait_for_function("document.getElementById('offlineStatus').textContent === 'Ready offline'", timeout=15000)
+        self.page.reload(); self.page.wait_for_function('window.__stillwaveReady === true && !!navigator.serviceWorker.controller')
+        self.assertFalse(self.page.locator('#updateButton').is_visible())
+        self.server.next_release = True
+        try:
+            self.page.evaluate('navigator.serviceWorker.getRegistration().then(r=>r.update())')
+            self.page.locator('#updateButton').wait_for(state='visible', timeout=15000)
+            self.page.locator('#updateButton').click()
+            self.page.wait_for_function("window.__stillwaveReady === true && document.getElementById('offlineStatus').textContent === 'Ready offline'", timeout=15000)
+            self.assertFalse(self.page.locator('#updateButton').is_visible())
+        finally:
+            self.server.next_release = False
+        self.assertEqual(self.errors, [])
+
+    def test_a_worklet_that_cannot_load_falls_back_to_the_script_processor(self):
+        self.page.goto(self.url + 'js/settings.js')
+        result = self.page.evaluate('''async()=>{
+          const {StillwaveEngine}=await import('./audio.js');const e=new StillwaveEngine();e.workletUrl='../missing-worklet.js';
+          await e.start({seed:7,style:'lofi',duration:0,volume:.6});await new Promise(r=>setTimeout(r,2500));
+          let peak=0;for(let i=0;i<20;i++){peak=Math.max(peak,e.getLevel());await new Promise(r=>setTimeout(r,50));}
+          const fallback=!!e.renderer,playing=e.getState().playing;e.stop();return {peak,fallback,playing};
+        }''')
+        self.assertTrue(result['fallback']); self.assertTrue(result['playing']); self.assertGreater(result['peak'], 0.01)
 
 
 if __name__ == '__main__':

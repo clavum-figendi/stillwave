@@ -1,4 +1,5 @@
-import {MODE_DEFAULTS, MODES, STYLES, SYNTHS, AMBIENCES, SCALES, THEMES, DURATIONS, normalizeSettings, loadSettings, saveSettings, formatTime} from './settings.js';
+import {MODE_DEFAULTS, STYLES, SYNTHS, AMBIENCES, SCALES, THEMES, DURATIONS, FADES, BREATHS, normalizeSettings, loadSettings, saveSettings, formatTime, randomSeed} from './settings.js';
+import {MAX_PRESETS, loadPresets, savePresets, upsertPreset, uniqueName, encodeSound, decodeSound} from './presets.js';
 import {NativeEngine} from './native.js';
 import {StillwaveEngine, renderWav} from './audio.js';
 import {setupOffline} from './offline.js';
@@ -9,7 +10,7 @@ function bootstrap() {
   const $ = id => document.getElementById(id);
   const native = Boolean(window.NativeAudio);
   const engine = native ? new NativeEngine(window.NativeAudio) : new StillwaveEngine();
-  let settings = loadSettings(), state = {playing: false, elapsed: 0}, busy = false, hasSession = false;
+  let settings = loadSettings(), presets = loadPresets(), state = {playing: false, elapsed: 0}, busy = false, hasSession = false;
 
   const STYLE_INFO = {
     ambient: ['Ambient', 'Slow pads and distant bells'], lofi: ['Lo-fi', 'Warm keys, soft beat'], piano: ['Piano', 'Felt piano, open harmony'],
@@ -24,15 +25,27 @@ function bootstrap() {
   const MIX = [['volume', 'i-volume', 'Volume'], ['musicVolume', 'i-chords', 'Chords'], ['melodyVolume', 'i-melody', 'Melody'], ['bassVolume', 'i-bass', 'Bass'], ['beatVolume', 'i-beat', 'Beat'], ['ambienceVolume', 'i-air', 'Atmosphere'],
     ['brightness', 'i-tone', 'Tone'], ['space', 'i-space', 'Space'], ['stereo', 'i-width', 'Width'], ['density', 'i-density', 'Activity']];
   const PULSE = [['intensity', 'Depth', 0, .6, .01], ['rateHz', 'Rate', .25, 32, .25]];
+  // Breathing guide: [label, note] per choice, and [word, seconds, lungs from, lungs to] per step.
+  const BREATH_INFO = {off: ['Off', 'A visual pacer on the score while sound plays.'], calm: ['Calm', 'In for 4, out for 6.'], box: ['Box', 'In 4, hold 4, out 4, hold 4.'], 478: ['4-7-8', 'In for 4, hold for 7, out for 8.']};
+  const BREATH_STEPS = {calm: [['In', 4, 0, 1], ['Out', 6, 1, 0]], box: [['In', 4, 0, 1], ['Hold', 4, 1, 1], ['Out', 4, 1, 0], ['Hold', 4, 0, 0]], 478: [['In', 4, 0, 1], ['Hold', 7, 1, 1], ['Out', 8, 1, 0]]};
+  Object.keys(BREATH_STEPS).forEach(key => { BREATH_STEPS[key].total = BREATH_STEPS[key].reduce((sum, step) => sum + step[1], 0); });
+  const KEY_BUTTONS = {n: 'newSound', s: 'stopButton', m: 'mixerButton', t: 'timerButton', b: 'presetsButton', '?': 'infoButton'};
+  const KEY_VOLUME = {'+': .05, '=': .05, '-': -.05};
+  const KEY_RADIO = {ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1, Home: -Infinity, End: Infinity};
   const icon = id => `<svg aria-hidden="true"><use href="#${id}"/></svg>`;
-  const option = (value, label, current) => `<option value="${value}"${String(value) === String(current) ? ' selected' : ''}>${label}</option>`;
+  const option = (value, label) => `<option value="${value}">${label}</option>`;
+  const radio = (attribute, value, label) => `<button type="button" role="radio" data-${attribute}="${value}">${label}</button>`;
+  const setText = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+  const describeSound = sound => `${MODE_NAMES[sound.mode]} · ${STYLE_INFO[sound.style][0]}${sound.ambience === 'none' ? '' : ` · ${AIR_NAMES[sound.ambience]}`}`;
 
   // Build repeated controls once; values are synced in render().
   $('styles').innerHTML = STYLES.map(style => `<button type="button" role="radio" class="style" data-style="${style}" title="${STYLE_INFO[style][1]}">${icon('s-' + style)}<span>${STYLE_INFO[style][0]}</span></button>`).join('');
   $('airs').innerHTML = AMBIENCES.map(air => `<button type="button" role="radio" class="air" data-air="${air}">${icon('a-' + air)}<span>${AIR_NAMES[air]}</span></button>`).join('');
   $('durations').innerHTML = DURATIONS.map(d => `<button type="button" role="radio" class="choice" data-duration="${d}">${d ? d + ' min' : 'No limit'}</button>`).join('');
+  $('fades').innerHTML = FADES.map(f => radio('fade', f, f ? f < 60 ? f + ' s' : f / 60 + ' min' : 'Off')).join('');
+  $('breaths').innerHTML = BREATHS.map(b => radio('breath', b, BREATH_INFO[b][0])).join('');
   $('themes').innerHTML = THEMES.map(theme => `<button type="button" role="radio" class="swatch" data-theme-choice="${theme}" aria-label="${THEME_NAMES[theme]} theme"><i data-swatch="${theme}"></i><span>${THEME_NAMES[theme]}</span></button>`).join('');
-  $('textScales').innerHTML = [[1, 'A'], [1.15, 'A+'], [1.3, 'A++']].map(([v, l]) => `<button type="button" role="radio" data-text-scale="${v}">${l}</button>`).join('');
+  $('textScales').innerHTML = [[1, 'A'], [1.15, 'A+'], [1.3, 'A++']].map(([v, l]) => radio('text-scale', v, l)).join('');
   const slider = ([key, glyph, label, min = 0, max = 1, step = .01]) => `<label class="slider">${glyph ? icon(glyph) : ''}<span class="slider-label">${label}</span><input type="range" min="${min}" max="${max}" step="${step}" data-key="${key}" id="${key}"><output id="${key}Value"></output></label>`;
   $('sliders').innerHTML = MIX.map(slider).join('');
   $('pulseSliders').innerHTML = PULSE.map(([key, label, min, max, step]) => slider([key, '', label, min, max, step])).join('');
@@ -41,12 +54,12 @@ function bootstrap() {
   $('scale').innerHTML = SCALES.map(s => option(s, s === 'auto' ? 'Automatic' : s[0].toUpperCase() + s.slice(1))).join('');
 
   // Score: real note-ons from the web engine, a synchronized shadow composer for native audio.
-  const score = new Score($('score'));
+  const canvas = $('score'), score = new Score(canvas);
   const reducedMotion = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
-  let preview = new ComposerClock(settings), shadow = native ? new ComposerClock(settings) : null, shadowBase = 0, shadowAt = 0, frame = 0, lastDraw = 0;
-  function motionAllowed() { return settings.visualizer && settings.motionEnabled && state.playing && !document.hidden && !(reducedMotion && reducedMotion.matches); }
+  let preview = new ComposerClock(settings), shadow = native ? new ComposerClock(settings) : null, shadowBase = 0, shadowAt = 0, frame = 0, lastDraw = 0, breathAt = 0, breathTimer = 0;
+  canvas.setAttribute('data-source', native ? 'composer' : 'engine');
+  function motionAllowed() { return settings.motionEnabled && state.playing && !document.hidden && !(reducedMotion && reducedMotion.matches); }
   function drawScore() {
-    const canvas = $('score');
     canvas.hidden = !settings.visualizer;
     if (!settings.visualizer) return;
     if (!hasSession && !state.playing) { score.draw(preview.advance(WINDOW + 1), WINDOW, {idle: true}); return; }
@@ -56,19 +69,36 @@ function bootstrap() {
     } else score.draw(engine.getNotes(), engine.now(), {level: engine.getLevel()});
     canvas.setAttribute('data-drawn', String(Date.now()));
   }
-  const canvas = () => $('score');
+  /** The breathing guide restarts with playback. Without motion it still counts, as text beside a still ring. */
+  function drawBreath() {
+    const steps = BREATH_STEPS[settings.breath], on = Boolean(steps) && state.playing;
+    $('breath').hidden = !on;
+    if (!on) { breathAt = 0; return; }
+    const now = performance.now();
+    if (!breathAt) breathAt = now;
+    let at = (now - breathAt) / 1000 % steps.total, i = 0;
+    while (i < steps.length - 1 && at >= steps[i][1]) at -= steps[i++][1];
+    const step = steps[i], lungs = step[2] + (step[3] - step[2]) * (1 - Math.cos(Math.PI * at / step[1])) / 2;
+    setText($('breathWord'), step[0]); setText($('breathCount'), String(Math.max(1, Math.ceil(step[1] - at))));
+    $('breathRing').style.transform = `scale(${motionAllowed() ? (.5 + .5 * lungs).toFixed(3) : 1})`;
+  }
   function animate(time) {
     frame = 0;
-    if (!motionAllowed()) { canvas().setAttribute('data-running', 'false'); return; }
-    if (time - lastDraw > 33) { drawScore(); lastDraw = time; }
+    const moving = motionAllowed(), scoring = moving && settings.visualizer, breathing = moving && settings.breath !== 'off';
+    if (!scoring && !breathing) return;
+    if (time - lastDraw > 33) { if (scoring) drawScore(); if (breathing) drawBreath(); lastDraw = time; }
     frame = requestAnimationFrame(animate);
   }
   function syncMotion() {
-    const running = motionAllowed();
-    canvas().setAttribute('data-running', String(running));
-    canvas().setAttribute('data-source', native ? 'composer' : 'engine');
-    if (running && !frame) frame = requestAnimationFrame(animate);
-    if (!running) { if (frame) cancelAnimationFrame(frame); frame = 0; drawScore(); }
+    const moving = motionAllowed(), scoring = moving && settings.visualizer, animated = scoring || (moving && settings.breath !== 'off');
+    const counting = !animated && settings.breath !== 'off' && state.playing && !document.hidden;
+    canvas.setAttribute('data-running', String(scoring));
+    if (animated && !frame) frame = requestAnimationFrame(animate);
+    if (!animated && frame) { cancelAnimationFrame(frame); frame = 0; }
+    if (counting && !breathTimer) breathTimer = setInterval(drawBreath, 250);
+    if (!counting && breathTimer) { clearInterval(breathTimer); breathTimer = 0; }
+    if (!scoring) drawScore();
+    drawBreath();
   }
 
   function announce(message, error) { $('status').textContent = message || ''; $('status').classList.toggle('error', Boolean(error)); }
@@ -77,7 +107,27 @@ function bootstrap() {
     $('storageStatus').textContent = saved ? '' : 'Settings can’t be saved in this browser. Sound still works.';
     return saved;
   }
-  const pressed = (selector, attribute, value) => document.querySelectorAll(selector).forEach(el => { const on = el.getAttribute(attribute) === String(value); el.setAttribute('aria-checked', String(on)); el.classList.toggle('on', on); });
+  /** Marks the chosen radio and keeps exactly one radio per group in the tab order (roving tabindex). */
+  function pressed(selector, attribute, value) {
+    const items = document.querySelectorAll(selector);
+    let chosen = false;
+    for (let i = 0; i < items.length; i++) {
+      const on = items[i].getAttribute(attribute) === String(value);
+      chosen = chosen || on;
+      items[i].setAttribute('aria-checked', String(on)); items[i].classList.toggle('on', on); items[i].tabIndex = on ? 0 : -1;
+    }
+    if (!chosen && items.length) items[0].tabIndex = 0;
+  }
+  /** Resolves true when the text reached the clipboard. The fallback field must live inside an open modal to be focusable. */
+  function copyText(text) {
+    const legacy = () => {
+      const field = document.createElement('textarea'); field.value = text; field.style.cssText = 'position:fixed;left:-9999px;top:0';
+      (document.querySelector('dialog.sheet[open]') || document.body).appendChild(field); field.select();
+      let copied = false; try { copied = document.execCommand('copy'); } catch (error) { copied = false; }
+      field.remove(); return copied;
+    };
+    return navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(text).then(() => true, legacy) : Promise.resolve(legacy());
+  }
 
   function applyTheme() {
     const root = document.documentElement;
@@ -86,6 +136,7 @@ function bootstrap() {
     root.style.setProperty('--text-scale', settings.textScale);
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) meta.content = getComputedStyle(root).getPropertyValue('--bg').trim();
+    score.invalidateColors();
   }
   function render() {
     applyTheme();
@@ -94,9 +145,11 @@ function bootstrap() {
     $('meta').textContent = (native ? shadow : preview).describe();
     pressed('[data-mode]', 'data-mode', settings.mode); pressed('[data-style]', 'data-style', settings.style);
     pressed('[data-air]', 'data-air', settings.ambience); pressed('[data-duration]', 'data-duration', settings.duration);
+    pressed('[data-fade]', 'data-fade', settings.fadeOut); pressed('[data-breath]', 'data-breath', settings.breath);
     pressed('[data-theme-choice]', 'data-theme-choice', settings.theme); pressed('[data-text-scale]', 'data-text-scale', settings.textScale);
     $('timerLabel').textContent = settings.duration ? `${settings.duration} min` : '∞';
     $('total').textContent = settings.duration ? ` / ${formatTime(settings.duration * 60)}` : '';
+    $('breathNote').textContent = BREATH_INFO[settings.breath][1];
     for (const [key] of MIX.concat(PULSE)) {
       const input = $(key); input.value = settings[key];
       input.style.setProperty('--fill', `${(settings[key] - Number(input.min)) / (Number(input.max) - Number(input.min)) * 100}%`);
@@ -104,6 +157,7 @@ function bootstrap() {
     }
     for (const key of ['synth', 'key', 'scale']) $(key).value = String(settings[key]);
     if (document.activeElement !== $('seed')) $('seed').value = settings.seed;
+    if (document.activeElement !== $('customDuration')) $('customDuration').value = settings.duration || '';
     $('motionEnabled').checked = settings.motionEnabled; $('visualizer').checked = settings.visualizer;
     $('pulseNote').textContent = settings.intensity === 0 ? 'Pulse is off.' : settings.mode === 'focus' && settings.rateHz === 16 ? 'Gentle loudness pulses on the music at 16 Hz. Not binaural beats; works on speakers. 0% turns them off.' : 'Experimental independent modulation rate. Not binaural beats. 0% turns it off.';
     renderState(); syncMotion();
@@ -161,11 +215,59 @@ function bootstrap() {
     try { engine.stop(); state = engine.getState(); hasSession = false; resetScore(); announce(''); render(); }
     catch (error) { announce(error.message, true); }
   }
+  /** A new seed takes over at the next bar, so the session and its timer carry on. */
+  function newVariation() { update({seed: randomSeed()}); announce('A new variation.'); }
+
+  // Saved sounds. Names are user text: always inserted as text nodes, never as markup.
+  function renderPresets(message) {
+    const list = $('presetList');
+    list.textContent = '';
+    for (const preset of presets) {
+      const item = document.createElement('li'), apply = document.createElement('button'), remove = document.createElement('button'), name = document.createElement('b'), detail = document.createElement('span');
+      name.textContent = preset.name; detail.textContent = `${describeSound(preset.sound)} · ${new ComposerClock(normalizeSettings(preset.sound)).describe()}`;
+      apply.type = 'button'; apply.className = 'preset'; apply.setAttribute('data-preset', preset.name); apply.appendChild(name); apply.appendChild(detail);
+      remove.type = 'button'; remove.className = 'icon-btn'; remove.setAttribute('data-remove-preset', preset.name); remove.setAttribute('aria-label', `Delete ${preset.name}`); remove.innerHTML = icon('i-trash');
+      item.appendChild(apply); item.appendChild(remove); list.appendChild(item);
+    }
+    $('presetName').placeholder = uniqueName(presets, describeSound(settings));
+    $('presetStatus').textContent = message || (presets.length ? '' : 'Nothing saved yet. Name the current sound, or just press Save.');
+  }
+  function storePresets(next, message) {
+    presets = next;
+    renderPresets(savePresets(presets) ? message : 'Saved sounds can’t be stored in this browser.');
+  }
+  $('presetForm').addEventListener('submit', event => {
+    event.preventDefault();
+    const field = $('presetName'), next = upsertPreset(presets, field.value.trim() ? field.value : field.placeholder, settings);
+    if (!next) { $('presetStatus').textContent = `You can keep ${MAX_PRESETS} sounds. Delete one to save another.`; return; }
+    field.value = ''; storePresets(next, `Saved “${next[0].name}”.`);
+  });
+  $('presetList').addEventListener('click', event => {
+    const apply = event.target.closest('[data-preset]'), remove = event.target.closest('[data-remove-preset]');
+    if (apply) {
+      const name = apply.getAttribute('data-preset'), preset = presets.filter(p => p.name === name)[0];
+      update(preset.sound); closeSheet($('presetsSheet')); announce(`Loaded “${name}”.`);
+    } else if (remove) {
+      const name = remove.getAttribute('data-remove-preset');
+      storePresets(presets.filter(p => p.name !== name), `Deleted “${name}”.`);
+    }
+  });
+  $('shareButton').addEventListener('click', () => copyText(`${location.href.split('#')[0]}#${encodeSound(settings)}`).then(copied => {
+    $('presetStatus').textContent = copied ? 'Link copied. Opening it recreates this sound.' : 'Copy unavailable in this browser.';
+  }));
+  /** Adopts a sound from the URL fragment (a share link), then clears the fragment so a reload keeps later changes. */
+  function adoptSharedSound() {
+    const sound = native ? null : decodeSound(location.hash);
+    if (!sound) return;
+    history.replaceState(null, '', location.pathname + location.search);
+    update(sound); announce('Loaded a shared sound.');
+  }
 
   // Sheets: native <dialog> with a simple fallback for engines without showModal.
   let opener = null;
   function openSheet(id) {
     const sheet = $(id); opener = document.activeElement;
+    if (id === 'presetsSheet') renderPresets();
     if (typeof sheet.showModal === 'function') { try { sheet.showModal(); } catch (error) { sheet.setAttribute('open', ''); } } else sheet.setAttribute('open', '');
     const first = sheet.querySelector('[data-close]'); if (first) first.focus();
   }
@@ -181,19 +283,32 @@ function bootstrap() {
     sheet.addEventListener('cancel', event => { event.preventDefault(); closeSheet(sheet); });
   });
   document.addEventListener('keydown', event => {
-    const open = document.querySelector('dialog.sheet[open]');
+    const target = event.target.closest ? event.target : document.body, open = document.querySelector('dialog.sheet[open]');
     if (open && event.key === 'Escape') { event.preventDefault(); closeSheet(open); return; }
-    if (!open && event.key === ' ' && !event.target.closest('input,select,textarea,button,summary')) { event.preventDefault(); togglePlay(); }
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    const from = target.closest('[role="radio"]'), move = KEY_RADIO[event.key];
+    if (from && move !== undefined) { // arrow keys walk a radio group, selecting as they go
+      const radios = Array.prototype.slice.call(from.closest('[role="radiogroup"]').querySelectorAll('[role="radio"]')), last = radios.length - 1;
+      const to = radios[move === -Infinity ? 0 : move === Infinity ? last : (radios.indexOf(from) + move + radios.length) % radios.length];
+      event.preventDefault(); to.focus(); to.click(); return;
+    }
+    if (open || target.closest('input,select,textarea')) return;
+    const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+    if (key === ' ' && !target.closest('button,summary')) { event.preventDefault(); togglePlay(); }
+    else if (KEY_BUTTONS[key]) { event.preventDefault(); $(KEY_BUTTONS[key]).click(); }
+    else if (KEY_VOLUME[key]) { event.preventDefault(); update({volume: Math.round((settings.volume + KEY_VOLUME[key]) * 100) / 100}); announce(`Volume ${Math.round(settings.volume * 100)}%`); }
   });
 
   // Delegated choices.
   document.addEventListener('click', event => {
-    const el = event.target.closest('[data-mode],[data-style],[data-air],[data-duration],[data-theme-choice],[data-text-scale]');
+    const el = event.target.closest('[data-mode],[data-style],[data-air],[data-duration],[data-fade],[data-breath],[data-theme-choice],[data-text-scale]');
     if (!el) return;
     if (el.dataset.mode) { const mode = el.dataset.mode; update(Object.assign({mode}, MODE_DEFAULTS[mode])); }
     else if (el.dataset.style) update({style: el.dataset.style});
     else if (el.dataset.air) update({ambience: el.dataset.air});
-    else if (el.dataset.duration !== undefined) { update({duration: Number(el.dataset.duration)}); closeSheet($('timerSheet')); }
+    else if (el.dataset.duration !== undefined) update({duration: Number(el.dataset.duration)});
+    else if (el.dataset.fade !== undefined) update({fadeOut: Number(el.dataset.fade)});
+    else if (el.dataset.breath) update({breath: el.dataset.breath}, false);
     else if (el.dataset.themeChoice) update({theme: el.dataset.themeChoice}, false);
     else if (el.dataset.textScale) update({textScale: Number(el.dataset.textScale)}, false);
   });
@@ -201,45 +316,25 @@ function bootstrap() {
   for (const key of ['synth', 'key', 'scale']) $(key).addEventListener('change', event => update({[key]: key === 'key' ? Number(event.target.value) : event.target.value}));
   $('motionEnabled').addEventListener('change', event => update({motionEnabled: event.target.checked}, false));
   $('visualizer').addEventListener('change', event => update({visualizer: event.target.checked}, false));
-  $('seed').addEventListener('change', event => {
-    const seed = Number(event.target.value);
-    if (!Number.isSafeInteger(seed) || seed < 1) { event.target.value = settings.seed; announce('Use a positive whole number for the seed.', true); return; }
-    update({seed});
+  // Whole-number fields validate with their own min/max/step, so the browser explains a bad value beside the field.
+  for (const [id, key] of [['seed', 'seed'], ['customDuration', 'duration']]) $(id).addEventListener('change', event => {
+    const input = event.target;
+    if (input.value === '') input.value = settings[key] || ''; else if (input.checkValidity()) update({[key]: Number(input.value)}); else input.reportValidity();
   });
   $('playButton').addEventListener('click', togglePlay);
   $('stopButton').addEventListener('click', stop);
-  $('newSound').addEventListener('click', async () => {
-    const wasPlaying = state.playing;
-    busy = true;
-    try {
-      engine.stop(); hasSession = false; state = engine.getState();
-      settings = normalizeSettings(Object.assign({}, settings, {seed: Math.floor(Math.random() * 2147483646) + 1})); persist();
-      resetScore(); render();
-      if (wasPlaying) { if (native) await new Promise(r => setTimeout(r, 120)); await engine.start(settings); hasSession = true; state = engine.getState(); }
-      announce('A new variation.');
-    } catch (error) { announce(error.message, true); }
-    busy = false; render();
-  });
-  $('mixerButton').addEventListener('click', () => openSheet('mixerSheet'));
-  $('timerButton').addEventListener('click', () => openSheet('timerSheet'));
-  $('settingsButton').addEventListener('click', () => openSheet('settingsSheet'));
-  $('infoButton').addEventListener('click', () => openSheet('infoSheet'));
+  $('newSound').addEventListener('click', newVariation);
+  for (const [button, sheet] of [['mixerButton', 'mixerSheet'], ['timerButton', 'timerSheet'], ['presetsButton', 'presetsSheet'], ['settingsButton', 'settingsSheet'], ['infoButton', 'infoSheet']]) $(button).addEventListener('click', () => openSheet(sheet));
   $('resetSound').addEventListener('click', () => {
-    if (!window.confirm('Reset sound settings and stop? Your look stays the same.')) return;
+    if (!window.confirm('Reset sound settings and stop? Your look and saved sounds stay the same.')) return;
     stop();
-    const look = {theme: settings.theme, textScale: settings.textScale, motionEnabled: settings.motionEnabled, visualizer: settings.visualizer, seed: settings.seed};
+    const look = {theme: settings.theme, textScale: settings.textScale, motionEnabled: settings.motionEnabled, visualizer: settings.visualizer, breath: settings.breath, seed: settings.seed};
     settings = normalizeSettings(look); persist(); resetScore(); render(); announce('Sound settings reset.');
   });
   $('resetUI').addEventListener('click', () => update({theme: 'auto', textScale: 1, motionEnabled: true, visualizer: true}, false));
-  document.querySelectorAll('.copy-source').forEach(button => button.addEventListener('click', () => {
-    const url = button.parentElement.querySelector('.source-url').textContent.trim();
-    const done = copied => { $('copyStatus').textContent = copied ? `Source ${button.dataset.source} copied. Open it in a browser.` : 'Copy unavailable. Select the address to copy it.'; };
-    const fallback = () => {
-      const field = document.createElement('textarea'); field.value = url; field.style.cssText = 'position:fixed;left:-9999px;top:0';
-      document.body.appendChild(field); field.select(); let ok = false; try { ok = document.execCommand('copy'); } catch (error) { ok = false; } field.remove(); done(ok);
-    };
-    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(url).then(() => done(true), fallback); else fallback();
-  }));
+  document.querySelectorAll('.copy-source').forEach(button => button.addEventListener('click', () => copyText(button.parentElement.querySelector('.source-url').textContent.trim()).then(copied => {
+    $('copyStatus').textContent = copied ? `Source ${button.dataset.source} copied. Open it in a browser.` : 'Copy unavailable. Select the address to copy it.';
+  })));
 
   let installEvent = null;
   window.addEventListener('beforeinstallprompt', event => { event.preventDefault(); installEvent = event; $('installPrompt').hidden = false; });
@@ -260,9 +355,13 @@ function bootstrap() {
 
   if (native) {
     $('offlineStatus').textContent = 'Built in · works offline';
-    $('offlineButton').hidden = true;
+    $('offlineButton').hidden = true; $('shareRow').hidden = true; $('shareFact').hidden = true;
     $('exportButton').disabled = true; $('exportStatus').textContent = 'Recording export is available in the web version.';
-  } else setupOffline({button: $('offlineButton'), status: $('offlineStatus')});
+  } else {
+    setupOffline({button: $('offlineButton'), status: $('offlineStatus'), onUpdate() { $('updateButton').hidden = false; }});
+    $('updateButton').addEventListener('click', () => location.reload());
+    window.addEventListener('hashchange', adoptSharedSound);
+  }
 
   if (window.matchMedia) {
     const scheme = window.matchMedia('(prefers-color-scheme: dark)'), onScheme = () => render();
@@ -271,7 +370,7 @@ function bootstrap() {
   }
   window.addEventListener('resize', () => drawScore());
   document.addEventListener('visibilitychange', () => { readState(); syncMotion(); });
-  render(); persist(); readState(); setInterval(readState, native ? 1000 : 500);
+  render(); persist(); adoptSharedSound(); readState(); setInterval(readState, native ? 1000 : 500);
   window.__stillwaveReady = true;
 }
 try { bootstrap(); } catch (error) {

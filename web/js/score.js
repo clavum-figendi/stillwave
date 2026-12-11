@@ -29,7 +29,13 @@ export class ComposerClock {
 
 /** A drifting graphic score: every note the composer plays, coloured by layer. */
 export class Score {
-  constructor(canvas) { this.canvas = canvas; this.paint = canvas.getContext('2d'); }
+  constructor(canvas) { this.canvas = canvas; this.paint = canvas.getContext('2d'); this.colors = null; }
+  /** Call after the theme changes; layer colours are otherwise read from CSS once, not on every frame. */
+  invalidateColors() { this.colors = null; }
+  layerColors() {
+    const css = getComputedStyle(document.documentElement), color = name => css.getPropertyValue(name).trim(), pad = color('--pad');
+    return [pad, pad, color('--mel'), color('--bass'), color('--beat')];
+  }
   draw(notes, now, {level = 0, idle = false} = {}) {
     const paint = this.paint, canvas = this.canvas;
     if (!paint) return;
@@ -39,8 +45,7 @@ export class Score {
     if (canvas.width !== Math.round(w * ratio) || canvas.height !== Math.round(h * ratio)) { canvas.width = Math.round(w * ratio); canvas.height = Math.round(h * ratio); }
     paint.setTransform(ratio, 0, 0, ratio, 0, 0);
     paint.clearRect(0, 0, w, h);
-    const css = getComputedStyle(document.documentElement), color = name => css.getPropertyValue(name).trim();
-    const colors = [color('--pad'), color('--pad'), color('--mel'), color('--bass'), color('--beat')];
+    const colors = this.colors || (this.colors = this.layerColors());
     const head = w * (idle ? 1 : .78), pxs = head / WINDOW, top = 56, bottom = h > 330 ? h - 168 : h * .52; // keep clear of the title
     const y = midi => bottom - (Math.max(LOW, Math.min(HIGH, midi)) - LOW) / (HIGH - LOW) * (bottom - top);
     for (let i = 0; i < notes.length; i++) {

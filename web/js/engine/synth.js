@@ -170,7 +170,7 @@ export class Renderer {
     this.log = new Float64Array(64 * 5); this.logHead = 0; this.logTotal = 0;
     this.noiseRng = new Rng((settings.seed ^ 0x51f15e) >>> 0);
     this.voiceSeed = new Rng((settings.seed ^ 0x2545f491) >>> 0);
-    this.playing = false; this.envelope = 0;
+    this.playing = false; this.envelope = 0; this.played = 0; this.session = 1;
     this.volume = settings.volume; this.intensity = settings.intensity; this.rate = settings.rateHz;
     this.music = settings.musicVolume; this.bass = settings.bassVolume; this.melody = settings.melodyVolume; this.beat = settings.beatVolume;
     this.space = settings.space; this.stereo = settings.stereo; this.ambienceVolume = settings.ambienceVolume;
@@ -259,6 +259,8 @@ export class Renderer {
     const texture = AMBIENCES.indexOf(s.ambience);
     const allMuted = s.musicVolume === 0 && s.bassVolume === 0 && s.melodyVolume === 0 && s.beatVolume === 0 && (texture < 0 || s.ambienceVolume === 0);
     const targetVolume = allMuted ? 0 : s.volume, toneTarget = this.toneTarget();
+    // A timed session fades out over its last fadeOut seconds, counted in frames actually played (pauses excluded).
+    const limit = s.duration * 60 * sr, fade = Math.min(limit, s.fadeOut * sr);
     this.composeUntil(this.frames + frameCount + Math.round(sr * .1));
     const st = this.composer.style;
     for (let n = 0; n < frameCount; n++, this.frames++) {
@@ -275,6 +277,9 @@ export class Renderer {
       for (let i = 0; i < this.textures.length; i++) this.textures[i] += ((i === texture ? 1 : 0) - this.textures[i]) * this.smooth;
       if ((this.frames & 1023) === 0) this.updateReverb();
       this.envelope = this.playing ? Math.min(1, this.envelope + 1 / (sr * .4)) : Math.max(0, this.envelope - 1 / (sr * .18));
+      if (this.playing) this.played++;
+      const remaining = limit - this.played, ending = remaining > 0 ? remaining / fade : 0;
+      this.session = this.rampTo(this.session, fade > 0 && remaining < fade ? ending * ending : 1);
 
       this.wow += .45 / sr; if (this.wow >= 1) this.wow -= 1;
       this.flutter += 6.1 / sr; if (this.flutter >= 1) this.flutter -= 1;
@@ -365,7 +370,7 @@ export class Renderer {
       L0 = midS + side; R0 = midS - side;
       const peak = Math.max(Math.abs(L0), Math.abs(R0));
       this.limit = peak * this.limit > .7 ? .7 / peak : Math.min(1, this.limit + .00002);
-      const gain = this.volume * this.envelope * .9;
+      const gain = this.volume * this.envelope * this.session * .9;
       const outL = gain === 0 ? 0 : Math.tanh(L0 * this.limit) * gain, outR = gain === 0 ? 0 : Math.tanh(R0 * this.limit) * gain;
       if (right) { left[n] = outL; right[n] = outR; } else { left[n * 2] = outL; left[n * 2 + 1] = outR; }
     }

@@ -18,11 +18,12 @@ test('Java and JavaScript engines render the same music', {skip: !javac && 'java
   try {
     const sources = [...readdirSync(join(root, 'app/src/main/java/net/stillwave/audio')).map(f => join(root, 'app/src/main/java/net/stillwave/audio', f)), join(root, 'core-tests/net/stillwave/audio/ParityDump.java')];
     execFileSync('javac', ['--release', '17', '-d', dir, ...sources.filter(f => f.endsWith('.java'))], {stdio: 'pipe'});
-    const cases = [...STYLES.map(style => ({style})), {style: 'lofi', synth: 'organ', ambience: 'rain', key: 4, scale: 'lydian'}, {style: 'ambient', mode: 'sleep', ambience: 'night', intensity: .5}];
-    for (const extra of cases) {
-      const settings = normalizeSettings({seed: 4242, volume: .7, ...extra}), seconds = 8, rate = 44100;
+    const cases = [...STYLES.map(style => ({style})), {style: 'lofi', synth: 'organ', ambience: 'rain', key: 4, scale: 'lydian'}, {style: 'ambient', mode: 'sleep', ambience: 'night', intensity: .5},
+      {style: 'piano', ambience: 'rain', duration: 1, fadeOut: 60, seconds: 61}];
+    for (const {seconds = 8, ...extra} of cases) {
+      const settings = normalizeSettings({seed: 4242, volume: .7, ...extra}), rate = 44100;
       const file = join(dir, 'out.f32');
-      const args = Object.entries({...settings, rate: settings.rateHz}).filter(([k]) => !['theme', 'textScale', 'motionEnabled', 'visualizer', 'v'].includes(k)).map(([k, v]) => `${k}=${v}`);
+      const args = Object.entries({...settings, rate: settings.rateHz}).filter(([k]) => !['theme', 'textScale', 'motionEnabled', 'visualizer', 'breath', 'v'].includes(k)).map(([k, v]) => `${k}=${v}`);
       execFileSync('java', ['-cp', dir, 'net.stillwave.audio.ParityDump', file, String(rate), String(seconds), ...args], {stdio: 'pipe'});
       const bytes = readFileSync(file), java = new Float32Array(bytes.buffer, bytes.byteOffset, bytes.length / 4);
       const r = new Renderer(rate, settings); r.setPlaying(true);
