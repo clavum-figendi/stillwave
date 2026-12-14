@@ -125,15 +125,28 @@
 
 <dialog class="sheet" id="mixerSheet" aria-labelledby="mixerTitle">
   <div class="sheet-head"><h2 id="mixerTitle">Mix</h2><button type="button" class="icon-btn" data-close aria-label="Close"><svg><use href="#i-close"/></svg></button></div>
+  <div id="masterSlider"></div>
+  <section class="pulse-card" aria-label="Rhythmic pulse">
+    <label class="switch"><span>Rhythmic pulse</span><input type="checkbox" id="pulseEnabled" aria-describedby="pulseSummary"><i></i></label>
+    <div class="choices" role="radiogroup" aria-label="Quick pulse rate" id="quickRates"></div>
+    <p class="fine" id="pulseSummary"></p>
+  </section>
+  <h3>Layers</h3>
   <div class="sliders" id="sliders"></div>
+  <h3>Sound</h3>
+  <div class="sliders" id="toneSliders"></div>
 </dialog>
 
 <dialog class="sheet" id="timerSheet" aria-labelledby="timerTitle">
   <div class="sheet-head"><h2 id="timerTitle">Session</h2><button type="button" class="icon-btn" data-close aria-label="Close"><svg><use href="#i-close"/></svg></button></div>
+  <div class="row-line" id="extensions" hidden>
+    <span id="remaining" role="timer"></span>
+    <span><button type="button" class="btn" id="addFive">+5 min</button> <button type="button" class="btn" id="addFifteen">+15 min</button></span>
+  </div>
   <div class="choices" role="radiogroup" aria-label="Session length" id="durations"></div>
   <div class="row-line"><label for="customDuration">Custom length</label><span class="inline"><input type="number" id="customDuration" min="1" max="720" step="1" inputmode="numeric" placeholder="1–720" aria-describedby="customUnit"><span class="unit" id="customUnit">min</span></span></div>
   <div class="row-line"><span id="fadeLabel">Fade out</span><span class="seg" role="radiogroup" aria-labelledby="fadeLabel" id="fades"></span></div>
-  <p class="fine">The sound fades out when time is up. Pause keeps your place; stop resets it.</p>
+  <p class="fine">The fade ends when the timer runs out. Pause keeps your place. Stop resets the timer.</p>
   <div class="row-line"><span id="breathLabel">Breathing guide</span><span class="seg" role="radiogroup" aria-labelledby="breathLabel" id="breaths"></span></div>
   <p class="fine" id="breathNote"></p>
 </dialog>
@@ -182,7 +195,7 @@
   <div class="sheet-head"><h2 id="infoTitle">How it works</h2><button type="button" class="icon-btn" data-close aria-label="Close"><svg><use href="#i-close"/></svg></button></div>
   <ul class="facts">
     <li><svg><use href="#i-melody"/></svg><span><b>Composed live, never looped.</b> Chords, melodies and rhythms are written on your device as you listen.</span></li>
-    <li><svg><use href="#i-pulse"/></svg><span><b>Optional pulse.</b> A soft loudness modulation on the music. Turn it off in Settings › Advanced.</span></li>
+    <li><svg><use href="#i-pulse"/></svg><span><b>Optional pulse.</b> A soft loudness modulation on the music. Compare rates or switch it off in Mix. Adjust depth in Settings › Advanced.</span></li>
     <li><svg><use href="#i-offline"/></svg><span><b>Private and offline.</b> No account, stream or tracking. After one visit it works without a connection.</span></li>
     <li><svg><use href="#i-volume"/></svg><span><b>Listen gently.</b> Start quiet and take breaks. This is a listening aid, not a treatment.</span></li>
     <li><svg><use href="#i-bookmark"/></svg><span><b>Keep what you like.</b> Save a sound with its mix and seed<span id="shareFact">, or copy a link that recreates it on another device</span>.</span></li>
@@ -201,7 +214,8 @@
   </details>
   <details class="research" id="about">
     <summary>Research, limits &amp; credits</summary>
-    <p>Woods et al. (2024), <i>Rapid modulation in music supports attention in listeners with attentional difficulties</i>, Communications Biology 7, 1376, studied amplitude-modulated music. Effects varied with listening order and self-reported attentional difficulty; it does not show that one pulse rate helps everyone.<sup>1</sup> Its stimuli confined modulation to 200 Hz–1 kHz; Stillwave modulates its whole music bus, so it does <b>not</b> reproduce those stimuli. Focus 16 Hz is a starting point; other rates are experimental independent modulation.</p>
+    <p>Woods et al. (2024), <i>Rapid modulation in music supports attention in listeners with attentional difficulties</i>, Communications Biology 7, 1376, studied amplitude-modulated music. Effects varied with listening order and self-reported attentional difficulty; it does not show that one pulse rate helps everyone.<sup>1</sup> Mix offers the study’s 8, 16 and 32 Hz rates. Stillwave targets the same 200–1,000 Hz range with gradual roll-off. The music, timing and depth differ from the experiment.</p>
+    <p>Haruvi et al. (2021) reported higher estimated focus during work with personalized soundscapes than silence. Arctop and Endel Sound funded that study.<sup>8</sup> It did not test Stillwave.</p>
     <p>A 2026 correction discloses that Kevin J. P. Woods is a Brain.fm employee with unexercised equity options, and Adam Hewett was an employee holding equity during the research.<sup>5</sup> A 2025 correction added Bernardo Cordovez as an author.<sup>6</sup> Stillwave is not affiliated with or endorsed by Brain.fm and makes no claims about focus, ADHD, sleep or meditation outcomes.</p>
     <p>Hearing risk depends on loudness and time; WHO advises keeping volume down and taking breaks.<sup>2</sup> Atmospheres are synthesized textures, not recordings.</p>
     <p>Credits: original composer, synthesizer and interface built for Stillwave with AI coding assistance (Hermes Agent, OpenAI, Anthropic Claude). Concept references: OpenFM<sup>3</sup> and focusmusic<sup>7</sup> (MIT; not vendored). Web Audio API<sup>4</sup>; Android AudioTrack. Fonts: Fraunces (Undercase Type) and Figtree (Erik Kennedy), SIL Open Font License 1.1, bundled. MIT licensed source.</p>
@@ -213,6 +227,7 @@
       <li><span class="source-url">https://pmc.ncbi.nlm.nih.gov/articles/PMC13076772</span><button type="button" class="icon-btn copy-source" data-source="5" aria-label="Copy source 5"><svg><use href="#i-copy"/></svg></button></li>
       <li><span class="source-url">https://pmc.ncbi.nlm.nih.gov/articles/PMC12420781</span><button type="button" class="icon-btn copy-source" data-source="6" aria-label="Copy source 6"><svg><use href="#i-copy"/></svg></button></li>
       <li><span class="source-url">https://github.com/petrbrzek/focusmusic</span><button type="button" class="icon-btn copy-source" data-source="7" aria-label="Copy source 7"><svg><use href="#i-copy"/></svg></button></li>
+      <li><span class="source-url">https://doi.org/10.3389/fncom.2021.760561</span><button type="button" class="icon-btn copy-source" data-source="8" aria-label="Copy source 8"><svg><use href="#i-copy"/></svg></button></li>
     </ol>
     <p class="fine" id="copyStatus" role="status"></p>
   </details>

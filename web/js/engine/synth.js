@@ -36,6 +36,21 @@ class Svf {
   }
 }
 
+// Parallel subtractive AM. Prewarp both -3 dB edges for the bilinear transform.
+// Keep the dry signal intact at zero depth and keep the filter warm while bypassed.
+export class PulseBand extends Svf {
+  constructor(sr) {
+    super();
+    const lo = Math.tan(Math.PI * 200 / sr), hi = Math.tan(Math.PI * 1000 / sr);
+    const center = Math.sqrt(lo * hi);
+    this.set(sr, sr * Math.atan(center) / Math.PI, center / (hi - lo));
+  }
+  process(input, dip) {
+    this.run(input);
+    return input - dip * this.k * this.band;
+  }
+}
+
 export class Voice {
   constructor(sampleRate) {
     this.sr = sampleRate; this.active = false; this.rng = new Rng(1);
@@ -178,6 +193,7 @@ export class Renderer {
     const texture = AMBIENCES.indexOf(settings.ambience); if (texture >= 0) this.textures[texture] = 1;
     this.tape = this.composer.style.tape; this.vinyl = this.composer.style.vinyl; this.delayMix = this.composer.style.delay; this.size = this.composer.style.reverb;
     this.ramp = 1 / (sr * .3); this.smooth = 1 - Math.exp(-1 / (sr * .2));
+    this.pulseL = new PulseBand(sr); this.pulseR = new PulseBand(sr); this.pulseEcho = new PulseBand(sr);
     this.amPhase = 0; this.wow = 0; this.flutter = 0; this.lp1L = 0; this.lp1R = 0; this.lp2L = 0; this.lp2R = 0;
     this.brown = 0; this.slow = 0; this.mid = 0; this.fast = 0; this.crackle = 0; this.drip = 0; this.chirp = 0; this.ambL = 0; this.ambR = 0; this.pop = 0;
     this.windF = new Svf(); this.windF.set(sr, 600, 2); this.streamF = new Svf(); this.streamF.set(sr, 900, 6);
@@ -278,8 +294,11 @@ export class Renderer {
       if ((this.frames & 1023) === 0) this.updateReverb();
       this.envelope = this.playing ? Math.min(1, this.envelope + 1 / (sr * .4)) : Math.max(0, this.envelope - 1 / (sr * .18));
       if (this.playing) this.played++;
-      const remaining = limit - this.played, ending = remaining > 0 ? remaining / fade : 0;
+      const remaining = limit - this.played, ending = fade > 0 && remaining > 0 ? remaining / fade : 0;
       this.session = this.rampTo(this.session, fade > 0 && remaining < fade ? ending * ending : 1);
+
+      // End on the audio clock even if the host timer is throttled and Fade is off.
+      if (limit && remaining < sr * .02) this.session = Math.min(this.session, Math.max(0, remaining / (sr * .02)));
 
       this.wow += .45 / sr; if (this.wow >= 1) this.wow -= 1;
       this.flutter += 6.1 / sr; if (this.flutter >= 1) this.flutter -= 1;
@@ -294,10 +313,11 @@ export class Renderer {
         else if (v.layer === L.BASS) bassS += x;
         else { drumL += x * v.gl; drumR += x * v.gr; }
       }
-      // Broad amplitude modulation on the music bus; bass, drums and atmosphere bypass it.
+      // Pulse the low mids of chords, arpeggios and melody; bass, drums and atmosphere bypass it.
       this.amPhase += this.rate / sr; if (this.amPhase >= 1) this.amPhase -= 1;
-      const am = 1 - this.intensity * .5 + this.intensity * .5 * Math.sin(TAU * this.amPhase);
-      let mL = (padL * this.music + melL * this.melody) * am, mR = (padR * this.music + melR * this.melody) * am;
+      const dip = this.intensity * .5 * (1 - Math.sin(TAU * this.amPhase));
+      let mL = this.pulseL.process(padL * this.music + melL * this.melody, dip);
+      let mR = this.pulseR.process(padR * this.music + melR * this.melody, dip);
       const noise = this.noiseRng.next() * 2 - 1;
       if (this.tape > .001 || this.vinyl > .001) {
         this.pop *= .9; if (this.noiseRng.next() < .00012 * this.vinyl) this.pop = this.noiseRng.next() * .5;
@@ -317,7 +337,7 @@ export class Renderer {
       const i0 = Math.floor(read), frac = read - i0, i1 = (i0 + 1) % size;
       const echoL = this.dL[i0] + (this.dL[i1] - this.dL[i0]) * frac, echoR = this.dR[i0] + (this.dR[i1] - this.dR[i0]) * frac;
       const feedback = .28 + .32 * this.space, send = this.delayMix * (.35 + .65 * this.space);
-      this.dL[this.dWrite] = (melL * this.melody * am + padL * this.music * am * .3) * send + echoR * feedback;
+      this.dL[this.dWrite] = this.pulseEcho.process(melL * this.melody + padL * this.music * .3, dip) * send + echoR * feedback;
       this.dR[this.dWrite] = echoL * feedback;
       this.dWrite = (this.dWrite + 1) % size;
 

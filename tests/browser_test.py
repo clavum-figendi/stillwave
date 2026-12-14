@@ -78,6 +78,68 @@ class BrowserTests(unittest.TestCase):
         if advanced:
             self.page.locator('#advanced summary').click()
 
+    def test_compare_rates_and_bypass_keep_session_and_custom_depth(self):
+        self.context.add_init_script(FAKE_NATIVE)
+        self.open()
+        self.play()
+        self.open_settings()
+        self.page.locator('#intensity').fill('0.31')
+        self.page.keyboard.press('Escape')
+        self.page.locator('#mixerButton').click()
+        self.page.locator('[data-hz="8"]').click()
+        self.page.keyboard.press('ArrowRight')
+        self.page.keyboard.press('ArrowRight')
+        self.assertEqual(self.page.locator('[data-hz="32"]').get_attribute('aria-checked'), 'true')
+        for _ in range(2):
+            self.page.locator('.pulse-card .switch').click()
+        calls = self.page.evaluate('window.nativeCalls')
+        self.assertEqual([c[0] for c in calls], ['start'] + ['update'] * 6)
+        self.assertEqual([c[1]['rateHz'] for c in calls[-5:]], [8, 16, 32, 32, 32])
+        self.assertEqual([c[1]['intensity'] for c in calls[-2:]], [0, .31])
+        self.assertEqual(len({c[1]['seed'] for c in calls}), 1)
+        self.assertIn('31%', self.page.locator('#pulseSummary').inner_text())
+        self.assertEqual(self.errors, [])
+
+    def test_extend_and_shorten_a_paused_session(self):
+        self.context.add_init_script(FAKE_NATIVE)
+        self.open()
+        self.play()
+        self.page.locator('#timerButton').click()
+        self.assertEqual(self.page.locator('#remaining').inner_text(), '23:48 left')
+        self.page.locator('#addFive').click()
+        self.page.keyboard.press('Escape')
+        self.page.locator('#playButton').click()
+        self.page.locator('#timerButton').click()
+        self.page.locator('#addFifteen').click()
+        self.assertEqual(self.page.locator('#remaining').inner_text(), '43:48 left')
+        self.page.locator('#customDuration').fill('716')
+        self.page.keyboard.press('Tab')
+        self.assertTrue(self.page.locator('#addFive').is_disabled())
+        self.page.locator('#customDuration').fill('1')
+        self.page.keyboard.press('Tab')
+        self.assertTrue(self.page.locator('#extensions').is_hidden())
+        self.assertEqual(self.page.locator('#playButton').get_attribute('aria-label'), 'Play')
+        self.assertEqual(self.page.evaluate('window.nativeCalls.filter(c=>c[0]==="stop").length'), 1)
+
+    def test_settings_changed_while_worklet_is_loading_reach_fallback(self):
+        self.page.goto(self.url + 'js/settings.js')
+        result = self.page.evaluate('''async()=>{
+          const {StillwaveEngine}=await import('./audio.js');
+          const e=new StillwaveEngine();
+          let rejectLoad;
+          const loading=new Promise((resolve,reject)=>{rejectLoad=reject});
+          const ctx=e.context=new AudioContext();
+          Object.defineProperty(ctx,'audioWorklet',{value:{addModule:()=>loading}});
+          const pending=e.build(ctx);
+          e.update({rateHz:8,intensity:.13});
+          rejectLoad(Error('Unavailable'));
+          await pending;
+          const {rateHz,intensity}=e.renderer.settings;
+          e.stop();
+          return [rateHz,intensity];
+        }''')
+        self.assertEqual(result, [8, .13])
+
     def test_worklet_engine_plays_composed_music_and_pauses_resumes_stops(self):
         self.open()
         self.play()

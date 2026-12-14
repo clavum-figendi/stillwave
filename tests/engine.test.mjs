@@ -109,7 +109,10 @@ test('a timed session fades to exact silence over its last played seconds; pause
   const energy = (signal, at) => signal.subarray(at * second, (at + 1) * second).reduce((sum, x) => sum + x * x, 0);
   const faded = render({...sound, fadeOut: 15}, 62), abrupt = render({...sound, fadeOut: 0}, 62), endless = render({...sound, duration: 0, fadeOut: 15}, 62);
   assert.deepEqual(faded.subarray(0, 44 * second), abrupt.subarray(0, 44 * second), 'identical before the fade');
-  assert.deepEqual(abrupt, endless, 'no fade without a timer or with fade-out off');
+  const cutoff = Math.floor(59.98 * SR) * 2 - 2;
+  assert.deepEqual(abrupt.subarray(0, cutoff), endless.subarray(0, cutoff), 'no long fade with fade-out off');
+  assert.equal(energy(abrupt, 60) + energy(abrupt, 61), 0, 'timer still ends without a host callback');
+  assert.ok(energy(endless, 61) > 1, 'untimed audio keeps playing');
   assert.ok(energy(faded, 40) > 1 && energy(faded, 50) < energy(faded, 40) * .7 && energy(faded, 58) < energy(faded, 50) * .2 && energy(faded, 59) > 0, 'gradual');
   assert.equal(energy(faded, 60) + energy(faded, 61), 0, 'silent once time is up');
   let step = 0; for (let i = 45 * second + 2; i < 60 * second; i++) step = Math.max(step, Math.abs(faded[i] - faded[i - 2]) - Math.abs(abrupt[i] - abrupt[i - 2]));

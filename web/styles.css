@@ -92,6 +92,10 @@ dialog.sheet[open] { animation: rise .22s ease-out; }
 dialog.sheet::backdrop { background: rgba(5, 10, 12, .5); }
 @media (min-width: 640px) { dialog.sheet { margin: auto; border-radius: 26px; } }
 .sheet-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+#mixerSheet { scroll-padding-top: 70px; }
+#mixerSheet .sheet-head { position: sticky; top: -16px; z-index: 1; margin: -16px -20px 0; padding: 16px 20px 8px; background: var(--raise); }
+#remaining { color: var(--mel); font-variant-numeric: tabular-nums; }
+#extensions { margin-bottom: 8px; }
 .sheet-head h2 { font: 500 1.6rem 'Fraunces', Georgia, serif; }
 dialog h3 { display: flex; align-items: center; font-size: .85rem; font-weight: 700; color: var(--muted); margin: 18px 0 8px; }
 dialog h3 svg { width: 18px; height: 18px; margin-right: 6px; }
@@ -152,6 +156,11 @@ select, input[type='number'], input[type='text'] { min-height: 46px; padding: 0 
 .btn svg { width: 20px; height: 20px; margin-right: 6px; }
 .btn.ghost { box-shadow: none; color: var(--muted); }
 .pulse { margin-top: 6px; }
+.pulse .slider-label { width: 4rem; }
+.pulse output { width: 5.5rem; }
+.pulse-card { margin: 8px 0 20px; padding: 4px 14px 14px; border: 1px solid var(--line); border-radius: 20px; }
+.pulse-card .choice { height: 46px; font-variant-numeric: tabular-nums; }
+.pulse-card .fine { margin-bottom: 0; }
 /* Saved sounds */
 .save-row { display: flex; align-items: center; margin: 4px 0 6px; }
 .save-row input { flex: 1; min-width: 0; margin-right: 8px; }
@@ -179,6 +188,12 @@ kbd { display: inline-block; min-width: 1.7em; padding: 1px 6px; border-radius: 
 
 @keyframes rise { from { opacity: 0; transform: translateY(16px); } to { opacity: 1; transform: none; } }
 @media (prefers-reduced-motion: reduce) { dialog.sheet[open] { animation: none; } .stage-progress i { transition: none; } }
+/* Give the thumb a full track on narrow phones, including at A++ text size. */
+@media (max-width: 375px) {
+  #mixerSheet .slider { display: grid; grid-template-columns: auto 1fr auto; margin-top: 8px; }
+  #mixerSheet .slider output { grid-column: 3; grid-row: 1; }
+  #mixerSheet input[type='range'] { grid-column: 1 / -1; grid-row: 2; width: 100%; }
+}
 @media (max-width: 420px) {
   #title { font-size: 2.7rem; }
   .stage { height: 42vh; border-radius: 24px; }

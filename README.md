@@ -6,7 +6,7 @@ streaming, analytics, external fonts or paid generation APIs.
 
 ## Get Stillwave
 
-- **Android:** 2.1.0 builds from this source; the latest signed APK is [1.1.0](https://github.com/clavum-figendi/stillwave/releases/tag/v1.1.0).
+- **Android:** 2.2.0 is the current source version; the latest signed APK is [1.1.0](https://github.com/clavum-figendi/stillwave/releases/tag/v1.1.0).
 - **Runtime evidence:** [Android 8, 10 and 15 emulator run](https://github.com/clavum-figendi/stillwave/actions/runs/43152424725),
   including cold offline start, UI controls, notification transport and screen-off
   native playback. Physical-device/OEM battery behavior is not yet measured.
@@ -15,6 +15,21 @@ The Android update uses the same package and signing identity as the 1.0.0 test
 build and 1.0.1 release. Install it over either to retain local app data.
 The emulator matrix tests debug APKs of the same production source; the signed
 release is independently verified for signature, permissions and bundled assets.
+
+## What's new in 2.2
+
+- **Compare pulses in Mix.** Switch between 8, 16 and 32 Hz or turn the pulse off
+  without restarting the music. Turn it back on to restore the depth during the
+  same visit. Fine-tune the rate and depth in Settings › Advanced.
+- **More selective sound.** Web and Android now target the 200–1,000 Hz region
+  of chords, arpeggios and melody. Earlier saved sounds retain their controls
+  and seed, though the pulse can sound different. [Research and limits](web/RESEARCH.md)
+  explain the filter, the listening comparisons and the evidence.
+- **Session controls.** Open a running or paused timer to see time left and add
+  5 or 15 minutes. A shorter limit that has already passed ends the session.
+  Timed audio stops even when the browser delays callbacks and fade-out is off.
+- **Playback fixes.** Mix changes made while the audio module loads take effect
+  at startup. Changing breathing patterns starts the new guide at its first step.
 
 ## What's new in 2.1
 

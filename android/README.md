@@ -128,8 +128,8 @@ For a consistent fresh seed, Stop then Start after editing; resume is not a rest
   releases AudioTrack and exits. A paused worker waits rather than spinning.
 - `SignalGenerator` is pure Java: evolving chord pads, bass, gentle notes and
   generated textures and four crossfaded synth timbres. Sinusoidal AM acts on the
-  broad pad/melody bus, with separate bass/atmosphere paths; this is not the
-  paper's 200–1000 Hz band-limited stimulus. Controls and frequencies interpolate,
+  200–1000 Hz region of chords, arpeggios and melody, with gradual roll-off.
+  Bass, drums and atmosphere bypass the pulse. Controls and frequencies interpolate,
   starts/resumes fade in,
   pauses/stops fade out and drain before pausing output. A bounded tanh output
   preserves headroom. No medical/clinical effectiveness claim is made.

@@ -1,4 +1,4 @@
-import {MODE_DEFAULTS, STYLES, SYNTHS, AMBIENCES, SCALES, THEMES, DURATIONS, FADES, BREATHS, normalizeSettings, loadSettings, saveSettings, formatTime, randomSeed} from './settings.js';
+import {MODE_DEFAULTS, STYLES, SYNTHS, AMBIENCES, SCALES, THEMES, DURATIONS, MAX_DURATION, FADES, BREATHS, normalizeSettings, loadSettings, saveSettings, formatTime, randomSeed} from './settings.js';
 import {MAX_PRESETS, loadPresets, savePresets, upsertPreset, uniqueName, encodeSound, decodeSound} from './presets.js';
 import {NativeEngine} from './native.js';
 import {StillwaveEngine, renderWav} from './audio.js';
@@ -47,7 +47,11 @@ function bootstrap() {
   $('themes').innerHTML = THEMES.map(theme => `<button type="button" role="radio" class="swatch" data-theme-choice="${theme}" aria-label="${THEME_NAMES[theme]} theme"><i data-swatch="${theme}"></i><span>${THEME_NAMES[theme]}</span></button>`).join('');
   $('textScales').innerHTML = [[1, 'A'], [1.15, 'A+'], [1.3, 'A++']].map(([v, l]) => radio('text-scale', v, l)).join('');
   const slider = ([key, glyph, label, min = 0, max = 1, step = .01]) => `<label class="slider">${glyph ? icon(glyph) : ''}<span class="slider-label">${label}</span><input type="range" min="${min}" max="${max}" step="${step}" data-key="${key}" id="${key}"><output id="${key}Value"></output></label>`;
-  $('sliders').innerHTML = MIX.map(slider).join('');
+  $('masterSlider').innerHTML = slider(MIX[0]);
+  $('sliders').innerHTML = MIX.slice(1, 6).map(slider).join('');
+  $('toneSliders').innerHTML = MIX.slice(6).map(slider).join('');
+  $('quickRates').innerHTML = [8, 16, 32].map(hz => `<button type="button" role="radio" class="choice" data-hz="${hz}">${hz} Hz</button>`).join('');
+  let lastDepth = settings.intensity || MODE_DEFAULTS[settings.mode].intensity;
   $('pulseSliders').innerHTML = PULSE.map(([key, label, min, max, step]) => slider([key, '', label, min, max, step])).join('');
   $('synth').innerHTML = SYNTHS.map(s => option(s, SYNTH_NAMES[s])).join('');
   $('key').innerHTML = option(-1, 'Automatic') + KEYS.map((k, i) => option(i, k)).join('');
@@ -153,19 +157,31 @@ function bootstrap() {
     for (const [key] of MIX.concat(PULSE)) {
       const input = $(key); input.value = settings[key];
       input.style.setProperty('--fill', `${(settings[key] - Number(input.min)) / (Number(input.max) - Number(input.min)) * 100}%`);
-      $(key + 'Value').textContent = key === 'rateHz' ? `${settings.rateHz} Hz` : `${Math.round(settings[key] * 100)}%`;
+      const displayed = key === 'rateHz' ? `${settings.rateHz} Hz` : `${Math.round(settings[key] * 100)}%`;
+      $(key + 'Value').textContent = displayed;
+      input.setAttribute('aria-valuetext', displayed);
     }
     for (const key of ['synth', 'key', 'scale']) $(key).value = String(settings[key]);
     if (document.activeElement !== $('seed')) $('seed').value = settings.seed;
     if (document.activeElement !== $('customDuration')) $('customDuration').value = settings.duration || '';
     $('motionEnabled').checked = settings.motionEnabled; $('visualizer').checked = settings.visualizer;
-    $('pulseNote').textContent = settings.intensity === 0 ? 'Pulse is off.' : settings.mode === 'focus' && settings.rateHz === 16 ? 'Gentle loudness pulses on the music at 16 Hz. Not binaural beats; works on speakers. 0% turns them off.' : 'Experimental independent modulation rate. Not binaural beats. 0% turns it off.';
+    if (settings.intensity) lastDepth = settings.intensity;
+    $('pulseEnabled').checked = settings.intensity > 0;
+    pressed('[data-hz]', 'data-hz', settings.rateHz);
+    $('pulseSummary').textContent = settings.intensity
+      ? `${settings.rateHz} Hz · ${Math.round(settings.intensity * 100)}% depth. Fine-tune in Settings › Advanced.`
+      : `Off. Switch on to resume at ${settings.rateHz} Hz or pick a rate.`;
+    $('pulseNote').textContent = settings.intensity === 0 ? 'Pulse is off.' : 'The pulse targets 200–1,000 Hz in the chords and melody. Set depth to 0% to switch it off.';
     renderState(); syncMotion();
   }
   function renderState() {
     const playing = Boolean(state.playing), elapsed = Number(state.elapsed) || 0;
     document.body.classList.toggle('is-playing', playing);
-    $('elapsed').textContent = formatTime(elapsed);
+    setText($('elapsed'), formatTime(elapsed));
+    $('extensions').hidden = !settings.duration || !hasSession;
+    setText($('remaining'), formatTime(Math.ceil(settings.duration * 60 - elapsed)) + ' left');
+    $('addFive').disabled = settings.duration + 5 > MAX_DURATION;
+    $('addFifteen').disabled = settings.duration + 15 > MAX_DURATION;
     $('progress').style.width = settings.duration ? `${Math.min(100, elapsed / (settings.duration * 60) * 100)}%` : '0%';
     const label = busy ? 'One moment' : playing ? 'Pause' : hasSession || elapsed > 0 ? 'Resume' : 'Play';
     $('playButton').setAttribute('aria-label', label); $('playButton').disabled = busy;
@@ -186,7 +202,13 @@ function bootstrap() {
   }
   function resetScore() { preview = new ComposerClock(settings); if (shadow) { shadow.reset(settings); shadowBase = 0; shadowAt = performance.now(); } }
   function update(patch, soundChange = true) {
+    if (patch.breath && patch.breath !== settings.breath) breathAt = 0;
     settings = normalizeSettings(Object.assign({}, settings, patch));
+    // A paused transport has no running timer to notice a new, already elapsed limit.
+    if (patch.duration && !state.playing && state.elapsed >= patch.duration * 60) {
+      stop();
+      announce('Session complete.');
+    }
     persist();
     if (soundChange) {
       try { engine.update(settings); } catch (error) { announce(error.message, true); }
@@ -299,11 +321,13 @@ function bootstrap() {
     else if (KEY_VOLUME[key]) { event.preventDefault(); update({volume: Math.round((settings.volume + KEY_VOLUME[key]) * 100) / 100}); announce(`Volume ${Math.round(settings.volume * 100)}%`); }
   });
 
+  $('pulseEnabled').addEventListener('change', () => update({intensity: $('pulseEnabled').checked ? lastDepth : 0}));
   // Delegated choices.
   document.addEventListener('click', event => {
-    const el = event.target.closest('[data-mode],[data-style],[data-air],[data-duration],[data-fade],[data-breath],[data-theme-choice],[data-text-scale]');
+    const el = event.target.closest('[data-hz],[data-mode],[data-style],[data-air],[data-duration],[data-fade],[data-breath],[data-theme-choice],[data-text-scale]');
     if (!el) return;
-    if (el.dataset.mode) { const mode = el.dataset.mode; update(Object.assign({mode}, MODE_DEFAULTS[mode])); }
+    if (el.dataset.hz) update({rateHz: Number(el.dataset.hz), intensity: lastDepth});
+    else if (el.dataset.mode) { const mode = el.dataset.mode; update(Object.assign({mode}, MODE_DEFAULTS[mode])); }
     else if (el.dataset.style) update({style: el.dataset.style});
     else if (el.dataset.air) update({ambience: el.dataset.air});
     else if (el.dataset.duration !== undefined) update({duration: Number(el.dataset.duration)});
@@ -321,6 +345,8 @@ function bootstrap() {
     const input = event.target;
     if (input.value === '') input.value = settings[key] || ''; else if (input.checkValidity()) update({[key]: Number(input.value)}); else input.reportValidity();
   });
+  $('addFive').addEventListener('click', () => update({duration: settings.duration + 5}));
+  $('addFifteen').addEventListener('click', () => update({duration: settings.duration + 15}));
   $('playButton').addEventListener('click', togglePlay);
   $('stopButton').addEventListener('click', stop);
   $('newSound').addEventListener('click', newVariation);

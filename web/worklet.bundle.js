@@ -459,6 +459,18 @@
       return v2;
     }
   };
+  var PulseBand = class extends Svf {
+    constructor(sr) {
+      super();
+      const lo = Math.tan(Math.PI * 200 / sr), hi = Math.tan(Math.PI * 1e3 / sr);
+      const center = Math.sqrt(lo * hi);
+      this.set(sr, sr * Math.atan(center) / Math.PI, center / (hi - lo));
+    }
+    process(input, dip) {
+      this.run(input);
+      return input - dip * this.k * this.band;
+    }
+  };
   var Voice = class {
     constructor(sampleRate2) {
       this.sr = sampleRate2;
@@ -762,6 +774,9 @@
       this.size = this.composer.style.reverb;
       this.ramp = 1 / (sr * 0.3);
       this.smooth = 1 - Math.exp(-1 / (sr * 0.2));
+      this.pulseL = new PulseBand(sr);
+      this.pulseR = new PulseBand(sr);
+      this.pulseEcho = new PulseBand(sr);
       this.amPhase = 0;
       this.wow = 0;
       this.flutter = 0;
@@ -944,8 +959,9 @@
         if ((this.frames & 1023) === 0) this.updateReverb();
         this.envelope = this.playing ? Math.min(1, this.envelope + 1 / (sr * 0.4)) : Math.max(0, this.envelope - 1 / (sr * 0.18));
         if (this.playing) this.played++;
-        const remaining = limit - this.played, ending = remaining > 0 ? remaining / fade : 0;
+        const remaining = limit - this.played, ending = fade > 0 && remaining > 0 ? remaining / fade : 0;
         this.session = this.rampTo(this.session, fade > 0 && remaining < fade ? ending * ending : 1);
+        if (limit && remaining < sr * 0.02) this.session = Math.min(this.session, Math.max(0, remaining / (sr * 0.02)));
         this.wow += 0.45 / sr;
         if (this.wow >= 1) this.wow -= 1;
         this.flutter += 6.1 / sr;
@@ -970,8 +986,9 @@
         }
         this.amPhase += this.rate / sr;
         if (this.amPhase >= 1) this.amPhase -= 1;
-        const am = 1 - this.intensity * 0.5 + this.intensity * 0.5 * Math.sin(TAU * this.amPhase);
-        let mL = (padL * this.music + melL * this.melody) * am, mR = (padR * this.music + melR * this.melody) * am;
+        const dip = this.intensity * 0.5 * (1 - Math.sin(TAU * this.amPhase));
+        let mL = this.pulseL.process(padL * this.music + melL * this.melody, dip);
+        let mR = this.pulseR.process(padR * this.music + melR * this.melody, dip);
         const noise = this.noiseRng.next() * 2 - 1;
         if (this.tape > 1e-3 || this.vinyl > 1e-3) {
           this.pop *= 0.9;
@@ -996,7 +1013,7 @@
         const i0 = Math.floor(read), frac = read - i0, i1 = (i0 + 1) % size;
         const echoL = this.dL[i0] + (this.dL[i1] - this.dL[i0]) * frac, echoR = this.dR[i0] + (this.dR[i1] - this.dR[i0]) * frac;
         const feedback = 0.28 + 0.32 * this.space, send = this.delayMix * (0.35 + 0.65 * this.space);
-        this.dL[this.dWrite] = (melL * this.melody * am + padL * this.music * am * 0.3) * send + echoR * feedback;
+        this.dL[this.dWrite] = this.pulseEcho.process(melL * this.melody + padL * this.music * 0.3, dip) * send + echoR * feedback;
         this.dR[this.dWrite] = echoL * feedback;
         this.dWrite = (this.dWrite + 1) % size;
         let input = (mL + mR) * 0.5 + bassOut * 0.2 + (dL + dR) * 0.1 + (echoL + echoR) * 0.3;

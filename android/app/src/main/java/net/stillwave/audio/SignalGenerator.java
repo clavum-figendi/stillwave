@@ -4,8 +4,8 @@ import static net.stillwave.audio.Composer.*;
 
 /** Composer + voice pool + mixer + effects, owned by the audio worker only.
  * A port of Renderer in web/js/engine/synth.js; keep both in step. Allocation-free while rendering
- * (a new Composer is created only when the seed changes). Amplitude modulation covers the broad
- * music bus, not a selected frequency band; bass, drums and ambience bypass it.
+ * (a new Composer is created only when the seed changes). Amplitude modulation targets 200–1000 Hz
+ * on the music bus; bass, drums and ambience bypass it.
  */
 public final class SignalGenerator implements Composer.Sink {
     private static final double TAU = Math.PI * 2;
@@ -21,6 +21,13 @@ public final class SignalGenerator implements Composer.Sink {
     private final float[][] fdn = new float[4][], ap = new float[4][];
     private final int[] fdnLen = new int[4], fdnIdx = new int[4], apLen = new int[4], apIdx = new int[4];
     private final Svf windF = new Svf(), streamF = new Svf();
+    private final Svf pulseL = new Svf(), pulseR = new Svf(), pulseEcho = new Svf();
+
+    private static double pulse(Svf filter, double input, double dip) {
+        filter.run(input);
+        return input - dip * filter.k * filter.band;
+    }
+
     private final Rng noiseRng, voiceSeed;
     private Composer composer;
     private Settings settings, pending;
@@ -35,6 +42,12 @@ public final class SignalGenerator implements Composer.Sink {
         if (sampleRate != 44100 && sampleRate != 48000) throw new IllegalArgumentException("Unsupported sample rate");
         this.sampleRate = sampleRate; this.settings = settings;
         double sr = sampleRate;
+        // Prewarp the -3 dB edges as in PulseBand in synth.js.
+        double lo = Math.tan(Math.PI * 200 / sr), hi = Math.tan(Math.PI * 1000 / sr);
+        double center = Math.sqrt(lo * hi);
+        pulseL.set(sr, sr * Math.atan(center) / Math.PI, center / (hi - lo));
+        pulseR.set(sr, sr * Math.atan(center) / Math.PI, center / (hi - lo));
+        pulseEcho.set(sr, sr * Math.atan(center) / Math.PI, center / (hi - lo));
         composer = new Composer(settings);
         for (int i = 0; i < voices.length; i++) voices[i] = new Voice(sr);
         barStart = Math.round(sr * .05);
@@ -138,8 +151,11 @@ public final class SignalGenerator implements Composer.Sink {
             if ((frames & 1023) == 0) updateReverb();
             envelope = playing ? Math.min(1, envelope + 1 / (sr * .4)) : Math.max(0, envelope - 1 / (sr * .18));
             if (playing) played++;
-            double remaining = end - played, ending = remaining > 0 ? remaining / fade : 0;
+            double remaining = end - played, ending = fade > 0 && remaining > 0 ? remaining / fade : 0;
             session = rampTo(session, fade > 0 && remaining < fade ? ending * ending : 1);
+
+            // Match the renderer's final 20 ms de-click ramp even when Fade is off.
+            if (end > 0 && remaining < sr * .02) session = Math.min(session, Math.max(0, remaining / (sr * .02)));
 
             wow += .45 / sr; if (wow >= 1) wow -= 1;
             flutter += 6.1 / sr; if (flutter >= 1) flutter -= 1;
@@ -154,8 +170,9 @@ public final class SignalGenerator implements Composer.Sink {
                 else { drumL += x * v.gl; drumR += x * v.gr; }
             }
             amPhase += rate / sr; if (amPhase >= 1) amPhase -= 1;
-            double am = 1 - intensity * .5 + intensity * .5 * Math.sin(TAU * amPhase);
-            double mL = (padL * music + melL * melody) * am, mR = (padR * music + melR * melody) * am;
+            double dip = intensity * .5 * (1 - Math.sin(TAU * amPhase));
+            double mL = pulse(pulseL, padL * music + melL * melody, dip);
+            double mR = pulse(pulseR, padR * music + melR * melody, dip);
             double noise = noiseRng.next() * 2 - 1;
             if (tape > .001 || vinyl > .001) {
                 pop *= .9; if (noiseRng.next() < .00012 * vinyl) pop = noiseRng.next() * .5;
@@ -173,7 +190,7 @@ public final class SignalGenerator implements Composer.Sink {
             int i0 = (int) Math.floor(read), i1 = (i0 + 1) % dSize;
             double frac = read - i0, echoL = dL[i0] + (dL[i1] - dL[i0]) * frac, echoR = dR[i0] + (dR[i1] - dR[i0]) * frac;
             double feedback = .28 + .32 * space, send = delayMix * (.35 + .65 * space);
-            dL[dWrite] = (float) ((melL * melody * am + padL * music * am * .3) * send + echoR * feedback);
+            dL[dWrite] = (float) (pulse(pulseEcho, melL * melody + padL * music * .3, dip) * send + echoR * feedback);
             dR[dWrite] = (float) (echoL * feedback);
             dWrite = (dWrite + 1) % dSize;
 

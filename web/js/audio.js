@@ -15,11 +15,13 @@ export class StillwaveEngine {
     this.workletUrl = new URL('./worklet.bundle.js', document.baseURI).href;
   }
   async build(context) {
-    const settings = this.settings;
     this.analyser = context.createAnalyser(); this.analyser.fftSize = 512;
     this.visualization = new Uint8Array(this.analyser.fftSize);
     // A worklet module that cannot load (blocked, or evicted from the offline cache) must not prevent playback.
     const worklet = Boolean(context.audioWorklet) && typeof AudioWorkletNode === 'function' && await context.audioWorklet.addModule(this.workletUrl).then(() => true, () => false);
+    if (context !== this.context) return;
+    // Controls can change while the module is loading.
+    const settings = this.settings;
     if (worklet) {
       this.node = new AudioWorkletNode(context, 'stillwave', {numberOfInputs: 0, outputChannelCount: [2], processorOptions: {settings}});
       this.node.port.onmessage = event => {
@@ -59,6 +61,7 @@ export class StillwaveEngine {
         this.context = new Context({latencyHint: 'playback'});
         this.notes = []; this.since = 0;
         await this.build(this.context);
+        if (token !== this.generation) return;
       } else this.send({type: 'settings', settings: this.settings});
       // resume() can stay pending forever when autoplay is blocked; never leave the transport waiting on it.
       await Promise.race([this.context.resume(), wait(RESUME_MS)]);
@@ -66,7 +69,7 @@ export class StillwaveEngine {
       if (this.context.state !== 'running') throw Error('Audio is blocked. Tap play again to allow sound.');
       this.send({type: 'playing', value: true});
       this.startedAt = this.context.currentTime; this.playing = true;
-      this.tick(); this.timer = setInterval(() => this.tick(), 250);
+      this.timer = setInterval(() => this.tick(), 250); this.tick();
     } catch (error) {
       if (token === this.generation) { this.stop(); this.error = error.message; }
       throw error;

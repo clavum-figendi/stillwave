@@ -636,6 +636,18 @@
       return v2;
     }
   };
+  var PulseBand = class extends Svf {
+    constructor(sr) {
+      super();
+      const lo = Math.tan(Math.PI * 200 / sr), hi = Math.tan(Math.PI * 1e3 / sr);
+      const center = Math.sqrt(lo * hi);
+      this.set(sr, sr * Math.atan(center) / Math.PI, center / (hi - lo));
+    }
+    process(input, dip) {
+      this.run(input);
+      return input - dip * this.k * this.band;
+    }
+  };
   var Voice = class {
     constructor(sampleRate) {
       this.sr = sampleRate;
@@ -939,6 +951,9 @@
       this.size = this.composer.style.reverb;
       this.ramp = 1 / (sr * 0.3);
       this.smooth = 1 - Math.exp(-1 / (sr * 0.2));
+      this.pulseL = new PulseBand(sr);
+      this.pulseR = new PulseBand(sr);
+      this.pulseEcho = new PulseBand(sr);
       this.amPhase = 0;
       this.wow = 0;
       this.flutter = 0;
@@ -1121,8 +1136,9 @@
         if ((this.frames & 1023) === 0) this.updateReverb();
         this.envelope = this.playing ? Math.min(1, this.envelope + 1 / (sr * 0.4)) : Math.max(0, this.envelope - 1 / (sr * 0.18));
         if (this.playing) this.played++;
-        const remaining = limit - this.played, ending = remaining > 0 ? remaining / fade : 0;
+        const remaining = limit - this.played, ending = fade > 0 && remaining > 0 ? remaining / fade : 0;
         this.session = this.rampTo(this.session, fade > 0 && remaining < fade ? ending * ending : 1);
+        if (limit && remaining < sr * 0.02) this.session = Math.min(this.session, Math.max(0, remaining / (sr * 0.02)));
         this.wow += 0.45 / sr;
         if (this.wow >= 1) this.wow -= 1;
         this.flutter += 6.1 / sr;
@@ -1147,8 +1163,9 @@
         }
         this.amPhase += this.rate / sr;
         if (this.amPhase >= 1) this.amPhase -= 1;
-        const am = 1 - this.intensity * 0.5 + this.intensity * 0.5 * Math.sin(TAU * this.amPhase);
-        let mL = (padL * this.music + melL * this.melody) * am, mR = (padR * this.music + melR * this.melody) * am;
+        const dip = this.intensity * 0.5 * (1 - Math.sin(TAU * this.amPhase));
+        let mL = this.pulseL.process(padL * this.music + melL * this.melody, dip);
+        let mR = this.pulseR.process(padR * this.music + melR * this.melody, dip);
         const noise = this.noiseRng.next() * 2 - 1;
         if (this.tape > 1e-3 || this.vinyl > 1e-3) {
           this.pop *= 0.9;
@@ -1173,7 +1190,7 @@
         const i0 = Math.floor(read), frac = read - i0, i1 = (i0 + 1) % size;
         const echoL = this.dL[i0] + (this.dL[i1] - this.dL[i0]) * frac, echoR = this.dR[i0] + (this.dR[i1] - this.dR[i0]) * frac;
         const feedback = 0.28 + 0.32 * this.space, send = this.delayMix * (0.35 + 0.65 * this.space);
-        this.dL[this.dWrite] = (melL * this.melody * am + padL * this.music * am * 0.3) * send + echoR * feedback;
+        this.dL[this.dWrite] = this.pulseEcho.process(melL * this.melody + padL * this.music * 0.3, dip) * send + echoR * feedback;
         this.dR[this.dWrite] = echoL * feedback;
         this.dWrite = (this.dWrite + 1) % size;
         let input = (mL + mR) * 0.5 + bassOut * 0.2 + (dL + dR) * 0.1 + (echoL + echoR) * 0.3;
@@ -1285,11 +1302,12 @@
       this.workletUrl = new URL("./worklet.bundle.js", document.baseURI).href;
     }
     async build(context) {
-      const settings = this.settings;
       this.analyser = context.createAnalyser();
       this.analyser.fftSize = 512;
       this.visualization = new Uint8Array(this.analyser.fftSize);
       const worklet = Boolean(context.audioWorklet) && typeof AudioWorkletNode === "function" && await context.audioWorklet.addModule(this.workletUrl).then(() => true, () => false);
+      if (context !== this.context) return;
+      const settings = this.settings;
       if (worklet) {
         this.node = new AudioWorkletNode(context, "stillwave", { numberOfInputs: 0, outputChannelCount: [2], processorOptions: { settings } });
         this.node.port.onmessage = (event) => {
@@ -1348,6 +1366,7 @@
           this.notes = [];
           this.since = 0;
           await this.build(this.context);
+          if (token !== this.generation) return;
         } else this.send({ type: "settings", settings: this.settings });
         await Promise.race([this.context.resume(), wait(RESUME_MS)]);
         if (token !== this.generation) return;
@@ -1355,8 +1374,8 @@
         this.send({ type: "playing", value: true });
         this.startedAt = this.context.currentTime;
         this.playing = true;
-        this.tick();
         this.timer = setInterval(() => this.tick(), 250);
+        this.tick();
       } catch (error) {
         if (token === this.generation) {
           this.stop();
@@ -1704,7 +1723,11 @@
     $("themes").innerHTML = THEMES.map((theme) => '<button type="button" role="radio" class="swatch" data-theme-choice="'.concat(theme, '" aria-label="').concat(THEME_NAMES[theme], ' theme"><i data-swatch="').concat(theme, '"></i><span>').concat(THEME_NAMES[theme], "</span></button>")).join("");
     $("textScales").innerHTML = [[1, "A"], [1.15, "A+"], [1.3, "A++"]].map(([v, l]) => radio("text-scale", v, l)).join("");
     const slider = ([key, glyph, label, min = 0, max = 1, step = 0.01]) => '<label class="slider">'.concat(glyph ? icon(glyph) : "", '<span class="slider-label">').concat(label, '</span><input type="range" min="').concat(min, '" max="').concat(max, '" step="').concat(step, '" data-key="').concat(key, '" id="').concat(key, '"><output id="').concat(key, 'Value"></output></label>');
-    $("sliders").innerHTML = MIX.map(slider).join("");
+    $("masterSlider").innerHTML = slider(MIX[0]);
+    $("sliders").innerHTML = MIX.slice(1, 6).map(slider).join("");
+    $("toneSliders").innerHTML = MIX.slice(6).map(slider).join("");
+    $("quickRates").innerHTML = [8, 16, 32].map((hz) => '<button type="button" role="radio" class="choice" data-hz="'.concat(hz, '">').concat(hz, " Hz</button>")).join("");
+    let lastDepth = settings.intensity || MODE_DEFAULTS[settings.mode].intensity;
     $("pulseSliders").innerHTML = PULSE.map(([key, label, min, max, step]) => slider([key, "", label, min, max, step])).join("");
     $("synth").innerHTML = SYNTHS.map((s) => option(s, SYNTH_NAMES[s])).join("");
     $("key").innerHTML = option(-1, "Automatic") + KEYS.map((k, i) => option(i, k)).join("");
@@ -1843,21 +1866,31 @@
         const input = $(key);
         input.value = settings[key];
         input.style.setProperty("--fill", "".concat((settings[key] - Number(input.min)) / (Number(input.max) - Number(input.min)) * 100, "%"));
-        $(key + "Value").textContent = key === "rateHz" ? "".concat(settings.rateHz, " Hz") : "".concat(Math.round(settings[key] * 100), "%");
+        const displayed = key === "rateHz" ? "".concat(settings.rateHz, " Hz") : "".concat(Math.round(settings[key] * 100), "%");
+        $(key + "Value").textContent = displayed;
+        input.setAttribute("aria-valuetext", displayed);
       }
       for (const key of ["synth", "key", "scale"]) $(key).value = String(settings[key]);
       if (document.activeElement !== $("seed")) $("seed").value = settings.seed;
       if (document.activeElement !== $("customDuration")) $("customDuration").value = settings.duration || "";
       $("motionEnabled").checked = settings.motionEnabled;
       $("visualizer").checked = settings.visualizer;
-      $("pulseNote").textContent = settings.intensity === 0 ? "Pulse is off." : settings.mode === "focus" && settings.rateHz === 16 ? "Gentle loudness pulses on the music at 16 Hz. Not binaural beats; works on speakers. 0% turns them off." : "Experimental independent modulation rate. Not binaural beats. 0% turns it off.";
+      if (settings.intensity) lastDepth = settings.intensity;
+      $("pulseEnabled").checked = settings.intensity > 0;
+      pressed("[data-hz]", "data-hz", settings.rateHz);
+      $("pulseSummary").textContent = settings.intensity ? "".concat(settings.rateHz, " Hz · ").concat(Math.round(settings.intensity * 100), "% depth. Fine-tune in Settings › Advanced.") : "Off. Switch on to resume at ".concat(settings.rateHz, " Hz or pick a rate.");
+      $("pulseNote").textContent = settings.intensity === 0 ? "Pulse is off." : "The pulse targets 200–1,000 Hz in the chords and melody. Set depth to 0% to switch it off.";
       renderState();
       syncMotion();
     }
     function renderState() {
       const playing = Boolean(state.playing), elapsed = Number(state.elapsed) || 0;
       document.body.classList.toggle("is-playing", playing);
-      $("elapsed").textContent = formatTime(elapsed);
+      setText($("elapsed"), formatTime(elapsed));
+      $("extensions").hidden = !settings.duration || !hasSession;
+      setText($("remaining"), formatTime(Math.ceil(settings.duration * 60 - elapsed)) + " left");
+      $("addFive").disabled = settings.duration + 5 > MAX_DURATION;
+      $("addFifteen").disabled = settings.duration + 15 > MAX_DURATION;
       $("progress").style.width = settings.duration ? "".concat(Math.min(100, elapsed / (settings.duration * 60) * 100), "%") : "0%";
       const label = busy ? "One moment" : playing ? "Pause" : hasSession || elapsed > 0 ? "Resume" : "Play";
       $("playButton").setAttribute("aria-label", label);
@@ -1896,7 +1929,12 @@
       }
     }
     function update(patch, soundChange = true) {
+      if (patch.breath && patch.breath !== settings.breath) breathAt = 0;
       settings = normalizeSettings(Object.assign({}, settings, patch));
+      if (patch.duration && !state.playing && state.elapsed >= patch.duration * 60) {
+        stop();
+        announce("Session complete.");
+      }
       persist();
       if (soundChange) {
         try {
@@ -2085,10 +2123,12 @@
         announce("Volume ".concat(Math.round(settings.volume * 100), "%"));
       }
     });
+    $("pulseEnabled").addEventListener("change", () => update({ intensity: $("pulseEnabled").checked ? lastDepth : 0 }));
     document.addEventListener("click", (event) => {
-      const el = event.target.closest("[data-mode],[data-style],[data-air],[data-duration],[data-fade],[data-breath],[data-theme-choice],[data-text-scale]");
+      const el = event.target.closest("[data-hz],[data-mode],[data-style],[data-air],[data-duration],[data-fade],[data-breath],[data-theme-choice],[data-text-scale]");
       if (!el) return;
-      if (el.dataset.mode) {
+      if (el.dataset.hz) update({ rateHz: Number(el.dataset.hz), intensity: lastDepth });
+      else if (el.dataset.mode) {
         const mode = el.dataset.mode;
         update(Object.assign({ mode }, MODE_DEFAULTS[mode]));
       } else if (el.dataset.style) update({ style: el.dataset.style });
@@ -2109,6 +2149,8 @@
       else if (input.checkValidity()) update({ [key]: Number(input.value) });
       else input.reportValidity();
     });
+    $("addFive").addEventListener("click", () => update({ duration: settings.duration + 5 }));
+    $("addFifteen").addEventListener("click", () => update({ duration: settings.duration + 15 }));
     $("playButton").addEventListener("click", togglePlay);
     $("stopButton").addEventListener("click", stop);
     $("newSound").addEventListener("click", newVariation);
