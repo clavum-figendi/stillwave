@@ -122,7 +122,8 @@ sh android/run-core-tests.sh
 Code map: `web/js/presets.js` holds saved sounds and share links; `web/js/engine/composer.js`
 decides what to play, `web/js/engine/synth.js` renders it in blocks of up to 128 frames; their Java twins are
 `android/.../audio/Composer.java`, `Voice.java`, `Svf.java`, `Wave.java`, `Rng.java` and `SignalGenerator.java`.
-Change both sides together; the parity test fails otherwise.
+Change both sides together; the parity test fails otherwise. `web/js/worklet.js` plays the engine live and,
+started as a worker, writes WAV files through `web/js/wav.js`.
 
 Use relative paths to host under a GitHub Pages project path or at the root on
 Cloudflare Pages/Vercel/Netlify. Publish **web/**, not the repository root.

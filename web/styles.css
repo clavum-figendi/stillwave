@@ -1,7 +1,8 @@
 /* Stillwave — a night-sea palette with a candlelit melody colour. The memorable element is the live score;
    everything else stays quiet. Written for factory Android WebViews (Chrome 61): no flex gap, inset,
    aspect-ratio, clamp() or :focus-visible-only styles. */
-@font-face { font-family: 'Fraunces'; src: url('./assets/fonts/fraunces.woff2') format('woff2'); font-weight: 100 900; font-display: swap; }
+/* Fraunces is cut from the variable font at the one weight in use (wght 500, SOFT 0). */
+@font-face { font-family: 'Fraunces'; src: url('./assets/fonts/fraunces.woff2') format('woff2'); font-weight: 500; font-display: swap; }
 @font-face { font-family: 'Figtree'; src: url('./assets/fonts/figtree.woff2') format('woff2'); font-weight: 300 900; font-display: swap; }
 
 :root, [data-theme='night'] {

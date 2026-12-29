@@ -38,7 +38,7 @@ Styles select compositional recipes (tempo, harmonic language, instruments, patt
 - Browser audio uses the standard Web Audio API; MDN contributors' documentation is a technical reference, not clinical evidence.[4]
 - Android playback uses Android platform AudioTrack, a foreground playback service and MediaSession. No runtime external audio service, account or paid model API is needed.
 - Build tooling: esbuild 0.25.12 (MIT) and acorn (MIT); tests use Playwright (Apache-2.0) and Node's test runner. These are development tools, not bundled runtime libraries. Android build tooling uses Gradle and the Android Gradle Plugin.
-- Typography: Fraunces (The Fraunces Project Authors / Undercase Type) and Figtree (The Figtree Project Authors / Erik Kennedy), both SIL Open Font License 1.1, bundled from Fontsource with their licenses in `assets/fonts/`. No fonts are downloaded at runtime.
+- Typography: Fraunces (The Fraunces Project Authors / Undercase Type) and Figtree (The Figtree Project Authors / Erik Kennedy), both SIL Open Font License 1.1, bundled from Fontsource with their licenses in `assets/fonts/`. Fraunces is cut from its variable font to the one weight the app uses (500). No fonts are downloaded at runtime.
 - Stillwave source is MIT licensed. A copyright license does not establish third-party patent clearance.
 
 ## Privacy and offline boundary

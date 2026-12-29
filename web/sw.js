@@ -1,17 +1,17 @@
 // Bump the cache version whenever any bundled asset changes.
 const SCOPE_PREFIX=`stillwave-shell-${encodeURIComponent(new URL(self.registration.scope).pathname)}-`;
-const VERSION=`${SCOPE_PREFIX}v2.2.2`;
+const VERSION=`${SCOPE_PREFIX}v2.2.3`;
 const ASSETS=['./','./index.html','./app.bundle.js','./worklet.bundle.js','./sw.js','./styles.css','./RESEARCH.md','./manifest.webmanifest','./js/app.js','./js/settings.js','./js/audio.js','./js/native.js','./js/offline.js','./js/presets.js','./js/score.js','./js/wav.js','./js/worklet.js','./js/engine/composer.js','./js/engine/synth.js','./assets/icon.svg','./assets/icon-192.png','./assets/icon-512.png','./assets/fonts/fraunces.woff2','./assets/fonts/figtree.woff2','./assets/fonts/Fraunces-OFL.txt','./assets/fonts/Figtree-OFL.txt'];
 const urls=ASSETS.map(path=>new URL(path,self.registration.scope).href);
 async function check(){
   const cache=await caches.open(VERSION);
-  const missing=[];
-  for(const url of urls){const response=await cache.match(url);if(!response||!response.ok)missing.push(url);}
+  // addAll() stores only complete, successful responses, so the keys tell whether everything is here.
+  const held=new Set((await cache.keys()).map(request=>request.url)),missing=urls.filter(url=>!held.has(url));
   return {ready:missing.length===0,missing,total:urls.length,version:VERSION};
 }
 async function save(){
   const cache=await caches.open(VERSION),report=await check();
-  if(report.missing.length)await cache.addAll(report.missing.map(url=>new Request(url,{cache:'reload'})));
+  if(report.missing.length)await cache.addAll(report.missing.map(url=>new Request(url,{cache:'no-cache'})));
   return check();
 }
 self.addEventListener('install',event=>event.waitUntil((async()=>{
