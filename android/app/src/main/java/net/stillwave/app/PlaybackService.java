@@ -42,6 +42,7 @@ public final class PlaybackService extends Service {
     private AudioManager audioManager;
     private AudioFocusRequest focusRequest;
     private boolean requestedPlaying, foreground, receiverRegistered, destroyed;
+    private String notified; // Text of the notification posted last.
 
     public static String stateJson() {
         JSONObject state = new JSONObject();
@@ -136,7 +137,7 @@ public final class PlaybackService extends Service {
             scheduleEnd();
         }
         if (START.equals(action)) {
-            try { enterForeground(); }
+            try { if (!foreground) enterForeground(); }
             catch (RuntimeException forbidden) { reportError("Playback unavailable in background. Open the app and try again."); stopServiceCleanly(false); return; }
             if (audioManager.requestAudioFocus(focusRequest) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
                 reportError("Another app is using audio. Try again when it has finished.");
@@ -176,11 +177,14 @@ public final class PlaybackService extends Service {
         int flags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
         return START.equals(action) ? PendingIntent.getForegroundService(this, requestCode, intent, flags) : PendingIntent.getService(this, requestCode, intent, flags);
     }
-    private Notification notification() {
-        boolean playing = requestedPlaying;
+    private String notificationText(boolean playing) {
+        return playing ? capitalize(controls.mode) + " · " + capitalize(controls.style) : "Paused · tap play to resume";
+    }
+    private Notification notification(boolean playing) {
+        notified = notificationText(playing);
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_wave)
-                .setContentTitle("Stillwave").setContentText(playing ? capitalize(controls.mode) + " · " + capitalize(controls.style) : "Paused · tap play to resume")
+                .setContentTitle("Stillwave").setContentText(notified)
                 .setContentIntent(open).setVisibility(Notification.VISIBILITY_PUBLIC).setCategory(Notification.CATEGORY_TRANSPORT)
                 .setOngoing(playing).setOnlyAlertOnce(true).setShowWhen(false)
                 .setDeleteIntent(control(STOP, 3))
@@ -188,16 +192,18 @@ public final class PlaybackService extends Service {
                 .addAction(new Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel, "Stop", control(STOP, 2)).build())
                 .setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken()).setShowActionsInCompactView(0, 1)).build();
     }
+    /** Android requires this after every startForegroundService(); the first notification already reads as playing. */
     private void enterForeground() {
-        Notification notification = notification();
+        Notification notification = notification(true);
         if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIFICATION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
         else startForeground(NOTIFICATION, notification);
         foreground = true;
     }
+    /** Posts only when the notification would read differently: Android sheds bursts of updates, which could leave a stale control. */
     private void refreshNotification() {
         // MediaSession notifications are exempt from Android 13 notification denial.
         // startForeground is still mandatory even when the notification drawer hides them.
-        if (foreground) getSystemService(NotificationManager.class).notify(NOTIFICATION, notification());
+        if (foreground && !notificationText(requestedPlaying).equals(notified)) getSystemService(NotificationManager.class).notify(NOTIFICATION, notification(requestedPlaying));
     }
     /** Controllers advance the position themselves from its time and speed, so this is only sent when playback changes. */
     private void updateMediaState() {

@@ -41,6 +41,28 @@ public final class OfflineInstrumentation extends Instrumentation {
         }
     }
     private interface ThrowingRunnable { void run() throws Exception; }
+    private interface StateCheck { boolean test(JSONObject state) throws Exception; }
+    /** Poll the service: emulators take anything from milliseconds to seconds to act on a request. */
+    private static JSONObject awaitState(String message, StateCheck check) throws Exception {
+        long deadline = SystemClock.elapsedRealtime() + 8000;
+        while (true) {
+            JSONObject state = new JSONObject(PlaybackService.stateJson());
+            if (check.test(state)) return state;
+            require(SystemClock.elapsedRealtime() < deadline, message + ": " + state);
+            SystemClock.sleep(50);
+        }
+    }
+    /** Press the notification's first control once it reads as expected; the system posts updates asynchronously. */
+    private void pressNotification(String title) throws Exception {
+        long deadline = SystemClock.elapsedRealtime() + 8000;
+        while (true) {
+            android.service.notification.StatusBarNotification[] notices = getTargetContext().getSystemService(NotificationManager.class).getActiveNotifications();
+            android.app.Notification.Action action = notices.length == 0 ? null : notices[0].getNotification().actions[0];
+            if (action != null && title.contentEquals(action.title)) { action.actionIntent.send(); return; }
+            require(SystemClock.elapsedRealtime() < deadline, "Notification offers " + title + ", not " + (action == null ? "nothing" : action.title));
+            SystemClock.sleep(50);
+        }
+    }
     private static void require(boolean condition, String message) {
         if (!condition) throw new AssertionError(message);
     }
@@ -88,37 +110,29 @@ public final class OfflineInstrumentation extends Instrumentation {
         for (int i = 0; i < mixKeys.length; i++) require(expanded.get(mixKeys[i]) instanceof Number && Math.abs(((Number) expanded.get(mixKeys[i])).doubleValue() - mixValues[i]) < .0001, "Native expanded control preserved: " + mixKeys[i]);
         android.util.Log.i("StillwaveExpansion", "Expanded controls verified offline: " + expanded);
         require(getTargetContext().getSystemService(NotificationManager.class).getActiveNotifications().length > 0, "Media notification exists");
-        evaluate(web, "NativeAudio.pause(); true"); SystemClock.sleep(400);
-        JSONObject paused = new JSONObject(PlaybackService.stateJson());
-        require(!paused.getBoolean("playing"), "Pause bridge");
+        evaluate(web, "NativeAudio.pause(); true");
+        JSONObject paused = awaitState("Pause bridge", state -> !state.getBoolean("playing"));
         SystemClock.sleep(700);
         require(Math.abs(new JSONObject(PlaybackService.stateJson()).getDouble("elapsed") - paused.getDouble("elapsed")) < .03, "Paused clock frozen");
-        evaluate(web, "NativeAudio.start('{}'); true"); SystemClock.sleep(500);
-        require(new JSONObject(PlaybackService.stateJson()).getDouble("elapsed") > paused.getDouble("elapsed"), "Resume retains elapsed");
+        evaluate(web, "NativeAudio.start('{}'); true");
+        awaitState("Resume retains elapsed", state -> state.getBoolean("playing") && state.getDouble("elapsed") > paused.getDouble("elapsed"));
         // Exercise the real immutable notification PendingIntents, not just a bridge stub.
-        android.service.notification.StatusBarNotification[] notices = getTargetContext().getSystemService(NotificationManager.class).getActiveNotifications();
-        notices[0].getNotification().actions[0].actionIntent.send(); SystemClock.sleep(400);
-        require(!new JSONObject(PlaybackService.stateJson()).getBoolean("playing"), "Notification pause control");
-        notices = getTargetContext().getSystemService(NotificationManager.class).getActiveNotifications();
-        notices[0].getNotification().actions[0].actionIntent.send(); SystemClock.sleep(500);
-        require(new JSONObject(PlaybackService.stateJson()).getBoolean("playing"), "Notification play control");
+        pressNotification("Pause");
+        awaitState("Notification pause control", state -> !state.getBoolean("playing"));
+        pressNotification("Play");
+        awaitState("Notification play control", state -> state.getBoolean("playing"));
         if (android.os.Build.VERSION.SDK_INT >= 33) require(getTargetContext().checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED, "Playback works with notifications denied");
         evaluate(web, "NativeAudio.pause(); NativeAudio.start('{}'); true"); SystemClock.sleep(400);
-        require(new JSONObject(PlaybackService.stateJson()).getBoolean("playing"), "Rapid pause/resume clock acknowledges play");
+        awaitState("Rapid pause/resume clock acknowledges play", state -> state.getBoolean("playing"));
         // Move the session to just before a one-minute limit: the service's own timer has to end it.
         java.lang.reflect.Field clock = PlaybackService.class.getDeclaredField("CLOCK"), played = net.stillwave.audio.SessionClock.class.getDeclaredField("accumulated");
         clock.setAccessible(true); played.setAccessible(true);
         played.setLong(clock.get(null), 59_000_000_000L);
         evaluate(web, "NativeAudio.update('{\"duration\":1}'); true");
-        deadline = SystemClock.elapsedRealtime() + 4000;
-        while (new JSONObject(PlaybackService.stateJson()).getBoolean("playing") && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(100);
-        JSONObject ended = new JSONObject(PlaybackService.stateJson());
-        require(!ended.getBoolean("playing") && ended.getDouble("elapsed") == 0, "Session timer ends playback: " + ended);
+        awaitState("Session timer ends playback", state -> !state.getBoolean("playing") && state.getDouble("elapsed") == 0);
         SystemClock.sleep(500);
         evaluate(web, "NativeAudio.start('{\"duration\":0}'); true");
-        deadline = SystemClock.elapsedRealtime() + 8000;
-        while (!new JSONObject(PlaybackService.stateJson()).getBoolean("playing") && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(100);
-        require(new JSONObject(PlaybackService.stateJson()).getBoolean("playing"), "Playback starts again after a timed session");
+        awaitState("Playback starts again after a timed session", state -> state.getBoolean("playing"));
         long before = new JSONObject(PlaybackService.stateJson()).getLong("renderedFrames");
         runOnMainSync(() -> activity.moveTaskToBack(true));
         getUiAutomation().executeShellCommand("input keyevent KEYCODE_SLEEP").close();
