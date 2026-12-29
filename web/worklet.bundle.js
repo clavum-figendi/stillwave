@@ -389,6 +389,7 @@
 
   // web/js/engine/synth.js
   var TAU = Math.PI * 2;
+  var BLOCK = 128;
   var AMBIENCES = ["rain", "stream", "ocean", "wind", "fire", "night", "brown", "pink"];
   var ENV = [
     [1.2, 3, 0.8, 2.5, 0.5],
@@ -414,7 +415,23 @@
     [1e-3, 0.03, 0, 0.02, 0.5],
     [0.03, 0.17, 0, 0.08, 0.3]
   ];
-  var TONAL_MAX = I.GLASS;
+  function sine(p) {
+    p -= Math.floor(p + 0.5);
+    const z = p * p;
+    return p * (0.25 - z) * (25.132741080068055 + z * (-64.83582257510453 + z * (67.0767586866952 + z * (-38.49841879826203 + z * (14.065504059922759 - z * 3.1933718430287272)))));
+  }
+  function cosine(p) {
+    p -= Math.floor(p + 0.5);
+    const z = p * p;
+    return (0.0625 - z) * (15.999999994967666 + z * (-59.82733862712544 + z * (81.79271563914715 + z * (-58.620775925289784 + z * (25.91421570098937 + z * (-7.680326859776639 + z * 1.4164130715674423))))));
+  }
+  function soft(x) {
+    const z = x * x;
+    return z < 0.5625 ? x * (0.9999999901060956 + z * (-0.33333265731841794 + z * (0.13331992498600148 + z * (-0.05385004502673817 + z * (0.0213258256395131 + z * (-0.007478081260622847 + z * 0.0016390829723075145)))))) : Math.tanh(x);
+  }
+  function wrap(p) {
+    return p >= 1 ? p - Math.floor(p) : p;
+  }
   function blep(p, dt) {
     let v = 2 * p - 1;
     if (p < dt) {
@@ -458,6 +475,32 @@
       this.high = v0 - this.k * v1 - v2;
       return v2;
     }
+    /** Low-passes x[from, to) in place. */
+    lowpass(x, from, to) {
+      const a1 = this.a1, a2 = this.a2, a3 = this.a3;
+      let ic1 = this.ic1, ic2 = this.ic2;
+      for (let i = from; i < to; i++) {
+        const v3 = x[i] - ic2, v1 = a1 * ic1 + a2 * v3, v2 = ic2 + a2 * ic1 + a3 * v3;
+        ic1 = 2 * v1 - ic1;
+        ic2 = 2 * v2 - ic2;
+        x[i] = v2;
+      }
+      this.ic1 = ic1;
+      this.ic2 = ic2;
+    }
+    /** Adds gain × the band-passed x[from, to) to out. */
+    formant(x, out, from, to, gain) {
+      const a1 = this.a1, a2 = this.a2, a3 = this.a3;
+      let ic1 = this.ic1, ic2 = this.ic2;
+      for (let i = from; i < to; i++) {
+        const v3 = x[i] - ic2, v1 = a1 * ic1 + a2 * v3, v2 = ic2 + a2 * ic1 + a3 * v3;
+        ic1 = 2 * v1 - ic1;
+        ic2 = 2 * v2 - ic2;
+        out[i] += gain * v1;
+      }
+      this.ic1 = ic1;
+      this.ic2 = ic2;
+    }
   };
   var PulseBand = class extends Svf {
     constructor(sr) {
@@ -466,16 +509,29 @@
       const center = Math.sqrt(lo * hi);
       this.set(sr, sr * Math.atan(center) / Math.PI, center / (hi - lo));
     }
-    process(input, dip) {
-      this.run(input);
-      return input - dip * this.k * this.band;
+    /** Pulses the first n samples of x in place; dip holds the depth of each one. */
+    process(x, dip, n) {
+      const a1 = this.a1, a2 = this.a2, a3 = this.a3, k = this.k;
+      let ic1 = this.ic1, ic2 = this.ic2;
+      for (let i = 0; i < n; i++) {
+        const v0 = x[i], v3 = v0 - ic2, v1 = a1 * ic1 + a2 * v3, v2 = ic2 + a2 * ic1 + a3 * v3;
+        ic1 = 2 * v1 - ic1;
+        ic2 = 2 * v2 - ic2;
+        x[i] = v0 - dip[i] * k * v1;
+      }
+      this.ic1 = ic1;
+      this.ic2 = ic2;
     }
   };
   var Voice = class {
-    constructor(sampleRate2) {
+    /** `work` lends three block-sized scratch buffers shared by all voices: envelope, signal and an auxiliary. */
+    constructor(sampleRate2, work) {
       this.sr = sampleRate2;
       this.active = false;
       this.rng = new Rng(1);
+      this.shape = work[0];
+      this.out = work[1];
+      this.aux = work[2];
       this.ph = new Float64Array(6);
       this.inc = new Float64Array(6);
       this.amp = new Float64Array(6);
@@ -483,7 +539,7 @@
       this.f1 = new Svf();
       this.f2 = new Svf();
       this.f3 = new Svf();
-      this.ks = new Float32Array(Math.ceil(sampleRate2 / 25) + 4);
+      this.ks = new Float32Array(Math.ceil(sampleRate2 / 60) + 4);
     }
     start(inst, layer, midi, velocity, length, pan, seed, brightness) {
       const sr = this.sr, env = ENV[inst];
@@ -492,7 +548,6 @@
       this.active = true;
       this.t = 0;
       this.length = length;
-      this.releasing = false;
       this.freq = 440 * Math.pow(2, (midi - 69) / 12);
       this.gain = velocity * env[4];
       this.attack = 1 / Math.max(1, env[0] * sr);
@@ -507,8 +562,6 @@
       this.rng.s = seed >>> 0 || 1;
       this.bright = brightness;
       this.y = 0;
-      this.z = 0;
-      this.w = 0;
       for (let i = 0; i < 6; i++) {
         this.ph[i] = this.rng.next();
         this.amp[i] = 0;
@@ -526,17 +579,14 @@
           this.coef[n - 1] = Math.exp(-decay * (1 + 0.55 * (n - 1)) / sr);
         }
       } else if (inst === I.PLUCK) {
-        const size = this.ks.length, delay = Math.min(size - 3, Math.max(2, sr / f - 0.5));
-        this.delay = delay;
-        this.write = 0;
-        this.ks.fill(0);
-        let smooth = 0;
         const a = 0.06 + (0.15 + 0.45 * brightness) * Math.min(1, f / 600);
-        for (let i = 0; i < Math.ceil(delay) + 1; i++) {
-          smooth += a * (this.rng.next() * 2 - 1 - smooth);
+        let smooth = 0;
+        this.delay = Math.min(this.ks.length - 3, Math.max(2, sr / f - 0.5));
+        this.write = Math.ceil(this.delay) + 1;
+        for (let i = 0; i < this.write; i++) {
+          smooth += a * (this.noise() - smooth);
           this.ks[i] = smooth;
         }
-        this.write = Math.ceil(delay) + 1;
         this.damp = 0.4985 + 12e-4 * brightness - Math.min(4e-3, f / 4e5);
       } else if (inst === I.SNARE) this.f1.set(sr, 1800, 0.8);
       else if (inst === I.HAT) this.f1.set(sr, 7200, 0.7);
@@ -550,178 +600,337 @@
     noise() {
       return this.rng.next() * 2 - 1;
     }
-    /** One mono sample. pitch is the global tape wow multiplier. */
-    next(pitch) {
-      const sr = this.sr, f = this.freq, t = this.t / sr, inst = this.inst;
-      if (!this.releasing && this.t >= this.length) {
-        this.releasing = true;
-        this.stage = 2;
-      }
-      if (this.stage === 0) {
-        this.env += this.attack;
-        if (this.env >= 1) {
-          this.env = 1;
-          this.stage = 1;
-        }
-      } else if (this.stage === 1) this.env = this.sustain + (this.env - this.sustain) * this.decay;
-      else this.env *= this.release;
-      if ((this.stage === 2 || this.sustain === 0) && this.env < 1e-5 && this.t > 64) {
-        this.active = false;
-        return 0;
-      }
-      this.t++;
-      const dt = f * (inst <= TONAL_MAX ? pitch : 1) / sr;
-      const ph = this.ph;
-      let s = 0;
-      switch (inst) {
-        case I.SINE:
-          ph[0] = (ph[0] + dt) % 1;
-          s = Math.sin(TAU * ph[0]) + 0.12 * Math.sin(2 * TAU * ph[0]);
-          break;
-        case I.TRI: {
-          ph[0] = (ph[0] + dt) % 1;
-          const x = TAU * ph[0];
-          s = 0.81 * (Math.sin(x) - Math.sin(3 * x) / 9 + Math.sin(5 * x) / 25 - Math.sin(7 * x) / 49);
-          break;
-        }
-        case I.WARM: {
-          ph[0] = (ph[0] + dt * 1.0025) % 1;
-          ph[1] = (ph[1] + dt * 0.9975) % 1;
-          ph[2] = (ph[2] + dt * 0.5) % 1;
-          s = this.f1.run(0.5 * (blep(ph[0], dt) + blep(ph[1], dt)) + 0.3 * Math.sin(TAU * ph[2]));
-          break;
-        }
-        case I.FMPAD: {
-          ph[0] = (ph[0] + dt) % 1;
-          ph[1] = (ph[1] + dt * 2) % 1;
-          const index = 0.45 + 0.7 * Math.exp(-t * 0.6) * (0.5 + this.bright);
-          s = Math.sin(TAU * ph[0] + index * Math.sin(TAU * ph[1]));
-          break;
-        }
-        case I.ORGAN: {
-          ph[0] = (ph[0] + dt) % 1;
-          const x = TAU * ph[0];
-          s = (Math.sin(x) + 0.5 * Math.sin(2 * x) + 0.28 * Math.sin(3 * x) + 0.14 * Math.sin(4 * x) * this.bright + 0.07 * Math.sin(6 * x) * this.bright) / 1.7;
-          break;
-        }
-        case I.EPIANO: {
-          ph[0] = (ph[0] + dt) % 1;
-          ph[1] = (ph[1] + dt * 14) % 1;
-          const index = 1.6 * (0.4 + 0.6 * this.bright) * Math.exp(-t * 2.6) + 0.22;
-          s = Math.sin(TAU * ph[0] + index * Math.sin(TAU * ph[0])) + 0.07 * Math.exp(-t * 22) * Math.sin(TAU * ph[1]);
-          break;
-        }
-        case I.BELL: {
-          ph[0] = (ph[0] + dt) % 1;
-          ph[1] = (ph[1] + dt * 3.5) % 1;
-          ph[2] = (ph[2] + dt * 2.76) % 1;
-          s = Math.sin(TAU * ph[0] + 1.5 * Math.exp(-t * 1.2) * Math.sin(TAU * ph[1])) + 0.22 * Math.exp(-t * 2.5) * Math.sin(TAU * ph[2]);
-          break;
-        }
-        case I.PLUCK: {
-          const size = this.ks.length;
-          let read = this.write - this.delay;
-          if (read < 0) read += size;
-          const i0 = Math.floor(read), frac = read - i0, a = this.ks[i0 % size], b = this.ks[(i0 + 1) % size];
-          const y = a + (b - a) * frac;
-          const out = (y + this.y) * this.damp;
-          this.y = y;
-          this.ks[this.write] = out;
-          this.write = (this.write + 1) % size;
-          s = y * 1.6;
-          break;
-        }
-        case I.PIANO: {
-          for (let n = 0; n < 6; n++) {
-            ph[n] = (ph[n] + this.inc[n] * pitch) % 1;
-            this.amp[n] *= this.coef[n];
-            s += this.amp[n] * Math.sin(TAU * ph[n]);
+    /** exp(-rate × seconds) after that many frames. Tones start from it and advance by the constant fade(rate, 1). */
+    fade(rate, frames) {
+      return Math.exp(-rate * frames / this.sr);
+    }
+    /** Writes the next envelope values and returns how many there are: fewer than n once the voice falls silent. */
+    envelope(n) {
+      const shape = this.shape;
+      let env = this.env, i = 0;
+      while (i < n) {
+        if (this.t >= this.length) this.stage = 2;
+        const from = i, end = this.stage === 2 ? n : Math.min(n, i + this.length - this.t);
+        if (this.stage === 0) {
+          while (i < end && env < 1) shape[i++] = env = Math.min(1, env + this.attack);
+          if (env === 1) this.stage = 1;
+        } else {
+          const floor = this.stage === 2 ? 0 : this.sustain, factor = this.stage === 2 ? this.release : this.decay, least = floor === 0 && this.t > 64 ? 1e-5 : 0;
+          let rest = env - floor;
+          while (i < end && (rest *= factor) >= least) shape[i++] = floor + rest;
+          env = floor + rest;
+          if (i < end) {
+            this.active = false;
+            break;
           }
-          if (this.t < sr * 6e-3) s += this.noise() * 0.05 * this.bright * (1 - this.t / (sr * 6e-3));
-          break;
         }
-        case I.MALLET: {
-          ph[0] = (ph[0] + dt) % 1;
-          ph[1] = (ph[1] + dt * 4.07) % 1;
-          s = Math.sin(TAU * ph[0]) + 0.35 * Math.exp(-t * 14) * Math.sin(TAU * ph[1]);
-          if (this.t < sr * 3e-3) s += this.f1.run(this.noise()) * 0.25;
-          break;
-        }
-        case I.CHOIR: {
-          ph[0] = (ph[0] + dt * 1.003) % 1;
-          ph[1] = (ph[1] + dt * 0.997) % 1;
-          if ((this.t & 63) === 1) {
-            const m = 0.5 + 0.5 * Math.sin(TAU * (this.lfo + t * 0.07));
-            this.f1.set(sr, 800 - 350 * m, 6);
-            this.f2.set(sr, 1150 - 350 * m, 7);
-            this.f3.set(sr, 2900 - 120 * m, 9);
-          }
-          const src = blep(ph[0], dt) + blep(ph[1], dt);
-          this.f1.run(src);
-          this.f2.run(src);
-          this.f3.run(src);
-          s = (this.f1.band + 0.6 * this.f2.band + 0.25 * this.f3.band) * 0.9;
-          break;
-        }
-        case I.FLUTE: {
-          const vibrato = 1 + 45e-4 * Math.sin(TAU * (5.2 * t + this.lfo)) * Math.min(1, t / 0.7);
-          ph[0] = (ph[0] + dt * vibrato) % 1;
-          const x = TAU * ph[0];
-          s = Math.sin(x) + 0.18 * Math.sin(2 * x) + 0.06 * Math.sin(3 * x) + 0.1 * this.f1.run(this.noise());
-          break;
-        }
-        case I.BASS: {
-          ph[0] = (ph[0] + dt) % 1;
-          const x = TAU * ph[0];
-          s = Math.sin(x) + (0.18 + 0.25 * this.bright) * Math.sin(2 * x) + 0.06 * Math.sin(3 * x);
-          break;
-        }
-        case I.SUB:
-          ph[0] = (ph[0] + dt) % 1;
-          s = Math.sin(TAU * ph[0]) + 0.06 * Math.sin(2 * TAU * ph[0]);
-          break;
-        case I.SYNTH: {
-          ph[0] = (ph[0] + dt) % 1;
-          ph[1] = (ph[1] + dt * 1.006) % 1;
-          if ((this.t & 15) === 1) this.f1.set(sr, f * (1.2 + (3 + 9 * this.bright) * Math.exp(-t * 9)), 1.4);
-          s = this.f1.run(0.5 * (blep(ph[0], dt) + blep(ph[1], dt)));
-          break;
-        }
-        case I.GLASS: {
-          ph[0] = (ph[0] + dt) % 1;
-          ph[1] = (ph[1] + dt * 2.76) % 1;
-          ph[2] = (ph[2] + dt * 5.4) % 1;
-          s = Math.sin(TAU * ph[0]) + 0.3 * Math.exp(-t * 3) * Math.sin(TAU * ph[1]) + 0.12 * Math.exp(-t * 6) * Math.sin(TAU * ph[2]);
-          break;
-        }
-        case I.KICK:
-          ph[0] = (ph[0] + (44 + 80 * Math.exp(-t * 30)) / sr) % 1;
-          s = Math.sin(TAU * ph[0]) + (this.t < sr * 2e-3 ? this.noise() * 0.2 : 0);
-          break;
-        case I.SNARE:
-          s = this.f1.run(this.noise()) * 1.4 * Math.exp(-t * 4) + 0.4 * Math.exp(-t * 35) * Math.sin(TAU * 190 * t);
-          break;
-        case I.HAT:
-          this.f1.run(this.noise());
-          s = this.f1.high;
-          break;
-        case I.SHAKER:
-          this.f1.run(this.noise());
-          s = this.f1.band * 1.5;
-          break;
-        case I.RIM:
-          this.f1.run(this.noise());
-          s = 0.6 * Math.sin(TAU * 820 * t) * Math.exp(-t * 70) + this.f1.band * 0.8;
-          break;
-        case I.BRUSH:
-          s = this.f1.run(this.noise());
-          break;
-        default:
-          s = 0;
+        this.t += i - from;
       }
-      return s * this.env * this.gain;
+      this.env = env;
+      return i;
+    }
+    /** Adds n frames to a stereo bus, or to `left` alone when `right` is null. pitch is the tape wow multiplier per frame. */
+    render(n, pitch, left, right) {
+      const start = this.t, count = this.envelope(n), out = this.out, shape = this.shape, gain = this.gain, gl = gain * this.gl, gr = gain * this.gr;
+      if (!count) return;
+      TONES[this.inst](this, count, start, pitch);
+      if (right) for (let i = 0; i < count; i++) {
+        const x = out[i] * shape[i];
+        left[i] += x * gl;
+        right[i] += x * gr;
+      }
+      else for (let i = 0; i < count; i++) left[i] += out[i] * shape[i] * gain;
     }
   };
+  var TONES = [];
+  TONES[I.SINE] = (v, n, start, pitch) => {
+    const out = v.out, step = v.freq / v.sr;
+    let a = v.ph[0];
+    for (let i = 0; i < n; i++) {
+      a = wrap(a + step * pitch[i]);
+      out[i] = sine(a) * (1 + 0.24 * cosine(a));
+    }
+    v.ph[0] = a;
+  };
+  TONES[I.TRI] = (v, n, start, pitch) => {
+    const out = v.out, step = v.freq / v.sr;
+    let a = v.ph[0];
+    for (let i = 0; i < n; i++) {
+      a = wrap(a + step * pitch[i]);
+      const s = sine(a), z = s * s;
+      out[i] = 0.81 * s * (1 - 1 / 3 + 1 / 5 - 1 / 7 + z * (4 / 9 - 20 / 25 + 56 / 49 + z * (16 / 25 - 112 / 49 + z * (64 / 49))));
+    }
+    v.ph[0] = a;
+  };
+  TONES[I.WARM] = (v, n, start, pitch) => {
+    const out = v.out, step = v.freq / v.sr;
+    let a = v.ph[0], b = v.ph[1], c = v.ph[2];
+    for (let i = 0; i < n; i++) {
+      const dt = step * pitch[i];
+      a = wrap(a + dt * 1.0025);
+      b = wrap(b + dt * 0.9975);
+      c = wrap(c + dt * 0.5);
+      out[i] = 0.5 * (blep(a, dt) + blep(b, dt)) + 0.3 * sine(c);
+    }
+    v.ph[0] = a;
+    v.ph[1] = b;
+    v.ph[2] = c;
+    v.f1.lowpass(out, 0, n);
+  };
+  TONES[I.FMPAD] = (v, n, start, pitch) => {
+    const out = v.out, step = v.freq / v.sr, k = v.fade(0.6, 1), depth = 0.7 * (0.5 + v.bright);
+    let a = v.ph[0], b = v.ph[1], e = v.fade(0.6, start);
+    for (let i = 0; i < n; i++, e *= k) {
+      const dt = step * pitch[i];
+      a = wrap(a + dt);
+      b = wrap(b + dt * 2);
+      out[i] = sine(a + (0.45 + depth * e) / TAU * sine(b));
+    }
+    v.ph[0] = a;
+    v.ph[1] = b;
+  };
+  TONES[I.ORGAN] = (v, n, start, pitch) => {
+    const out = v.out, step = v.freq / v.sr, bright = v.bright;
+    let a = v.ph[0];
+    for (let i = 0; i < n; i++) {
+      a = wrap(a + step * pitch[i]);
+      const s = sine(a), c = cosine(a), z = s * s, s3 = s * (3 - 4 * z), c3 = c * (1 - 4 * z);
+      out[i] = (s + s * c + 0.28 * s3 + bright * (0.56 * s * c * (1 - 2 * z) + 0.14 * s3 * c3)) / 1.7;
+    }
+    v.ph[0] = a;
+  };
+  TONES[I.EPIANO] = (v, n, start, pitch) => {
+    const out = v.out, step = v.freq / v.sr, k = v.fade(2.6, 1), tine = v.fade(22, 1), depth = 1.6 * (0.4 + 0.6 * v.bright);
+    let a = v.ph[0], b = v.ph[1], e = v.fade(2.6, start), g = v.fade(22, start);
+    for (let i = 0; i < n; i++, e *= k, g *= tine) {
+      const dt = step * pitch[i];
+      a = wrap(a + dt);
+      b = wrap(b + dt * 14);
+      out[i] = sine(a + (depth * e + 0.22) / TAU * sine(a)) + 0.07 * g * sine(b);
+    }
+    v.ph[0] = a;
+    v.ph[1] = b;
+  };
+  TONES[I.BELL] = (v, n, start, pitch) => {
+    const out = v.out, step = v.freq / v.sr, k = v.fade(1.2, 1), upper = v.fade(2.5, 1);
+    let a = v.ph[0], b = v.ph[1], c = v.ph[2], e = v.fade(1.2, start), g = v.fade(2.5, start);
+    for (let i = 0; i < n; i++, e *= k, g *= upper) {
+      const dt = step * pitch[i];
+      a = wrap(a + dt);
+      b = wrap(b + dt * 3.5);
+      c = wrap(c + dt * 2.76);
+      out[i] = sine(a + 1.5 / TAU * e * sine(b)) + 0.22 * g * sine(c);
+    }
+    v.ph[0] = a;
+    v.ph[1] = b;
+    v.ph[2] = c;
+  };
+  TONES[I.PLUCK] = (v, n) => {
+    const out = v.out, ks = v.ks, size = ks.length, damp = v.damp;
+    let write = v.write, y = v.y, read = write - v.delay;
+    if (read < 0) read += size;
+    let at = Math.floor(read), from = ks[at];
+    const frac = read - at;
+    for (let i = 0; i < n; i++) {
+      if (++at === size) at = 0;
+      const to = ks[at], x = from + (to - from) * frac;
+      ks[write] = (x + y) * damp;
+      if (++write === size) write = 0;
+      y = x;
+      from = to;
+      out[i] = x * 1.6;
+    }
+    v.write = write;
+    v.y = y;
+  };
+  TONES[I.PIANO] = (v, n, start, pitch) => {
+    const out = v.out, seed = v.aux, hammer = v.sr * 6e-3, decay = 0.55 + v.freq / 700;
+    let wow = 0;
+    for (let i = 0; i < n; i++) wow += pitch[i];
+    for (let p = 0; p < 6; p++) {
+      const w = v.inc[p] * wow / n, k = v.coef[p], g = v.amp[p] * v.fade(decay * (1 + 0.55 * p), start);
+      seed[p] = g * Math.sin(TAU * v.ph[p]);
+      seed[p + 6] = g / k * Math.sin(TAU * (v.ph[p] - w));
+      seed[p + 12] = 2 * k * Math.cos(TAU * w);
+      seed[p + 18] = -k * k;
+      v.ph[p] = wrap(v.ph[p] + w * n);
+    }
+    out.fill(0, 0, n);
+    for (let p = 0; p < 6; p += 3) {
+      const a = seed[p + 12], b = seed[p + 13], c = seed[p + 14], d = seed[p + 18], e = seed[p + 19], f = seed[p + 20];
+      let x1 = seed[p], y1 = seed[p + 1], z1 = seed[p + 2], x2 = seed[p + 6], y2 = seed[p + 7], z2 = seed[p + 8];
+      for (let i = 0; i < n; i++) {
+        const x = a * x1 + d * x2, y = b * y1 + e * y2, z = c * z1 + f * z2;
+        x2 = x1;
+        x1 = x;
+        y2 = y1;
+        y1 = y;
+        z2 = z1;
+        z1 = z;
+        out[i] += x + y + z;
+      }
+    }
+    for (let i = 0; i < n && start + i + 1 < hammer; i++) out[i] += v.noise() * 0.05 * v.bright * (1 - (start + i + 1) / hammer);
+  };
+  TONES[I.MALLET] = (v, n, start, pitch) => {
+    const out = v.out, step = v.freq / v.sr, k = v.fade(14, 1), hammer = v.sr * 3e-3;
+    let a = v.ph[0], b = v.ph[1], e = v.fade(14, start);
+    for (let i = 0; i < n; i++, e *= k) {
+      const dt = step * pitch[i];
+      a = wrap(a + dt);
+      b = wrap(b + dt * 4.07);
+      out[i] = sine(a) + 0.35 * e * sine(b);
+    }
+    v.ph[0] = a;
+    v.ph[1] = b;
+    for (let i = 0; i < n && start + i + 1 < hammer; i++) out[i] += v.f1.run(v.noise()) * 0.25;
+  };
+  TONES[I.CHOIR] = (v, n, start, pitch) => {
+    const out = v.out, source = v.aux, sr = v.sr, step = v.freq / sr;
+    let a = v.ph[0], b = v.ph[1];
+    for (let i = 0; i < n; i++) {
+      const dt = step * pitch[i];
+      a = wrap(a + dt * 1.003);
+      b = wrap(b + dt * 0.997);
+      source[i] = blep(a, dt) + blep(b, dt);
+    }
+    v.ph[0] = a;
+    v.ph[1] = b;
+    out.fill(0, 0, n);
+    for (let from = 0, to; from < n; from = to) {
+      const t = start + from;
+      if (t % 64 === 0) {
+        const m = 0.5 + 0.5 * sine(v.lfo + t / sr * 0.07);
+        v.f1.set(sr, 800 - 350 * m, 6);
+        v.f2.set(sr, 1150 - 350 * m, 7);
+        v.f3.set(sr, 2900 - 120 * m, 9);
+      }
+      to = Math.min(n, from + 64 - t % 64);
+      v.f1.formant(source, out, from, to, 0.9);
+      v.f2.formant(source, out, from, to, 0.54);
+      v.f3.formant(source, out, from, to, 0.225);
+    }
+  };
+  TONES[I.FLUTE] = (v, n, start, pitch) => {
+    const out = v.out, sr = v.sr, step = v.freq / sr, lfo = v.lfo;
+    let a = v.ph[0];
+    for (let i = 0; i < n; i++) {
+      const t = (start + i) / sr;
+      a = wrap(a + step * pitch[i] * (1 + 45e-4 * sine(5.2 * t + lfo) * Math.min(1, t / 0.7)));
+      const s = sine(a);
+      out[i] = s * (1.18 + 0.36 * cosine(a) - 0.24 * s * s) + 0.1 * v.f1.run(v.noise());
+    }
+    v.ph[0] = a;
+  };
+  TONES[I.BASS] = (v, n, start, pitch) => {
+    const out = v.out, step = v.freq / v.sr, second = 2 * (0.18 + 0.25 * v.bright);
+    let a = v.ph[0];
+    for (let i = 0; i < n; i++) {
+      a = wrap(a + step * pitch[i]);
+      const s = sine(a);
+      out[i] = s * (1.18 + second * cosine(a) - 0.24 * s * s);
+    }
+    v.ph[0] = a;
+  };
+  TONES[I.SUB] = (v, n, start, pitch) => {
+    const out = v.out, step = v.freq / v.sr;
+    let a = v.ph[0];
+    for (let i = 0; i < n; i++) {
+      a = wrap(a + step * pitch[i]);
+      out[i] = sine(a) * (1 + 0.12 * cosine(a));
+    }
+    v.ph[0] = a;
+  };
+  TONES[I.SYNTH] = (v, n, start, pitch) => {
+    const out = v.out, step = v.freq / v.sr;
+    let a = v.ph[0], b = v.ph[1];
+    for (let i = 0; i < n; i++) {
+      const dt = step * pitch[i];
+      a = wrap(a + dt);
+      b = wrap(b + dt * 1.006);
+      out[i] = 0.5 * (blep(a, dt) + blep(b, dt));
+    }
+    v.ph[0] = a;
+    v.ph[1] = b;
+    for (let from = 0, to; from < n; from = to) {
+      const t = start + from;
+      if (t % 16 === 0) v.f1.set(v.sr, v.freq * (1.2 + (3 + 9 * v.bright) * v.fade(9, t)), 1.4);
+      to = Math.min(n, from + 16 - t % 16);
+      v.f1.lowpass(out, from, to);
+    }
+  };
+  TONES[I.GLASS] = (v, n, start, pitch) => {
+    const out = v.out, step = v.freq / v.sr, k = v.fade(3, 1), upper = v.fade(6, 1);
+    let a = v.ph[0], b = v.ph[1], c = v.ph[2], e = v.fade(3, start), g = v.fade(6, start);
+    for (let i = 0; i < n; i++, e *= k, g *= upper) {
+      const dt = step * pitch[i];
+      a = wrap(a + dt);
+      b = wrap(b + dt * 2.76);
+      c = wrap(c + dt * 5.4);
+      out[i] = sine(a) + 0.3 * e * sine(b) + 0.12 * g * sine(c);
+    }
+    v.ph[0] = a;
+    v.ph[1] = b;
+    v.ph[2] = c;
+  };
+  TONES[I.KICK] = (v, n, start) => {
+    const out = v.out, sr = v.sr, k = v.fade(30, 1), click = sr * 2e-3;
+    let a = v.ph[0], e = v.fade(30, start);
+    for (let i = 0; i < n; i++, e *= k) {
+      a = wrap(a + (44 + 80 * e) / sr);
+      out[i] = sine(a);
+    }
+    v.ph[0] = a;
+    for (let i = 0; i < n && start + i + 1 < click; i++) out[i] += v.noise() * 0.2;
+  };
+  TONES[I.SNARE] = (v, n, start) => {
+    const out = v.out, k = v.fade(4, 1), body = v.fade(35, 1);
+    let e = v.fade(4, start), g = v.fade(35, start);
+    for (let i = 0; i < n; i++, e *= k, g *= body) out[i] = v.f1.run(v.noise()) * 1.4 * e + 0.4 * g * sine(190 * (start + i) / v.sr);
+  };
+  TONES[I.HAT] = (v, n) => {
+    for (let i = 0; i < n; i++) {
+      v.f1.run(v.noise());
+      v.out[i] = v.f1.high;
+    }
+  };
+  TONES[I.SHAKER] = (v, n) => {
+    for (let i = 0; i < n; i++) {
+      v.f1.run(v.noise());
+      v.out[i] = v.f1.band * 1.5;
+    }
+  };
+  TONES[I.RIM] = (v, n, start) => {
+    const k = v.fade(70, 1);
+    let e = v.fade(70, start);
+    for (let i = 0; i < n; i++, e *= k) {
+      v.f1.run(v.noise());
+      v.out[i] = 0.6 * sine(820 * (start + i) / v.sr) * e + v.f1.band * 0.8;
+    }
+  };
+  TONES[I.BRUSH] = (v, n) => {
+    for (let i = 0; i < n; i++) v.out[i] = v.f1.run(v.noise());
+  };
+  var INTENSITY = 0;
+  var MUSIC = 1;
+  var BASS = 2;
+  var MELODY = 3;
+  var BEAT = 4;
+  var SPACE = 5;
+  var STEREO = 6;
+  var AIR = 7;
+  var RATE = 8;
+  var TONE = 9;
+  var TAPE = 10;
+  var VINYL = 11;
+  var DELAY = 12;
+  var SIZE = 13;
+  var TIME = 14;
+  var TEXTURES = 15;
+  var LINEAR = 8;
+  var CONTROLS = TEXTURES + AMBIENCES.length;
+  var FLOOR = 1e-18;
+  var buffer = () => new Float64Array(BLOCK);
   var Renderer = class {
     constructor(sampleRate2, settings) {
       if (!(sampleRate2 >= 8e3 && sampleRate2 <= 192e3)) throw RangeError("Unsupported sample rate");
@@ -730,8 +939,29 @@
       this.settings = settings;
       this.pending = null;
       this.composer = new Composer(settings);
+      this.padL = buffer();
+      this.padR = buffer();
+      this.melL = buffer();
+      this.melR = buffer();
+      this.bassM = buffer();
+      this.drumL = buffer();
+      this.drumR = buffer();
+      this.lefts = [this.padL, this.padL, this.melL, this.bassM, this.drumL];
+      this.rights = [this.padR, this.padR, this.melR, null, this.drumR];
+      this.pitch = buffer().fill(1);
+      this.warped = false;
+      this.dip = buffer();
+      this.send = buffer();
+      this.wetL = buffer();
+      this.wetR = buffer();
+      this.gain = buffer();
+      this.noise = buffer();
+      this.pops = buffer();
+      this.crackles = buffer();
+      this.drips = buffer();
+      const work = [buffer(), buffer(), buffer()];
       this.voices = [];
-      for (let i = 0; i < 40; i++) this.voices.push(new Voice(sr));
+      for (let i = 0; i < 40; i++) this.voices.push(new Voice(sr, work));
       const cap = 512;
       this.cap = cap;
       this.evTime = new Float64Array(cap);
@@ -754,26 +984,18 @@
       this.envelope = 0;
       this.played = 0;
       this.session = 1;
-      this.volume = settings.volume;
-      this.intensity = settings.intensity;
-      this.rate = settings.rateHz;
-      this.music = settings.musicVolume;
-      this.bass = settings.bassVolume;
-      this.melody = settings.melodyVolume;
-      this.beat = settings.beatVolume;
-      this.space = settings.space;
-      this.stereo = settings.stereo;
-      this.ambienceVolume = settings.ambienceVolume;
-      this.tone = this.toneTarget();
-      this.textures = new Float64Array(AMBIENCES.length);
-      const texture = AMBIENCES.indexOf(settings.ambience);
-      if (texture >= 0) this.textures[texture] = 1;
-      this.tape = this.composer.style.tape;
-      this.vinyl = this.composer.style.vinyl;
-      this.delayMix = this.composer.style.delay;
-      this.size = this.composer.style.reverb;
+      this.volume = this.loudness();
       this.ramp = 1 / (sr * 0.3);
       this.smooth = 1 - Math.exp(-1 / (sr * 0.2));
+      this.dSize = Math.ceil(sr * 1.25);
+      this.dL = new Float32Array(this.dSize);
+      this.dR = new Float32Array(this.dSize);
+      this.dWrite = 0;
+      this.now = new Float64Array(CONTROLS);
+      this.goal = new Float64Array(CONTROLS);
+      this.slope = new Float64Array(CONTROLS);
+      this.aim();
+      this.now.set(this.goal);
       this.pulseL = new PulseBand(sr);
       this.pulseR = new PulseBand(sr);
       this.pulseEcho = new PulseBand(sr);
@@ -790,35 +1012,27 @@
       this.fast = 0;
       this.crackle = 0;
       this.drip = 0;
-      this.chirp = 0;
       this.ambL = 0;
       this.ambR = 0;
       this.pop = 0;
+      this.gurgle = 900;
       this.windF = new Svf();
       this.windF.set(sr, 600, 2);
       this.streamF = new Svf();
       this.streamF.set(sr, 900, 6);
-      this.dSize = Math.ceil(sr * 1.6);
-      this.dL = new Float32Array(this.dSize);
-      this.dR = new Float32Array(this.dSize);
-      this.dWrite = 0;
-      this.dTime = this.delayTarget();
       const lengths = [0.0371, 0.0437, 0.0497, 0.0563];
       this.fdn = [];
       this.fdnLen = new Int32Array(4);
       this.fdnIdx = new Int32Array(4);
       this.fdnLp = new Float64Array(4);
       this.fdnGain = new Float64Array(4);
-      this.fdnOut = new Float64Array(4);
       for (let i = 0; i < 4; i++) {
         this.fdnLen[i] = Math.round(lengths[i] * sr * 1.9);
         this.fdn.push(new Float32Array(this.fdnLen[i]));
       }
-      this.apLen = [Math.round(sr * 47e-4), Math.round(sr * 36e-4), Math.round(sr * 0.0127), Math.round(sr * 93e-4)];
-      this.ap = this.apLen.map((n) => new Float32Array(n));
+      this.ap = [47e-4, 36e-4, 0.0127, 93e-4].map((seconds) => new Float32Array(Math.round(sr * seconds)));
       this.apIdx = new Int32Array(4);
-      this.preLen = Math.round(sr * 0.018);
-      this.pre = new Float32Array(this.preLen);
+      this.pre = new Float32Array(Math.round(sr * 0.018));
       this.preIdx = 0;
       this.limit = 1;
       this.updateReverb();
@@ -826,14 +1040,50 @@
       this.sinkSpb = 1;
       this.sink = { note: (beat, beats, midi, velocity, inst, layer, pan) => this.push(beat, beats, midi, velocity, inst, layer, pan) };
     }
-    toneTarget() {
-      return 1 - Math.exp(-TAU * 650 * Math.pow(2, this.settings.brightness * 5) / this.sr);
+    /** The master volume asked for: exactly zero once every layer is muted. */
+    loudness() {
+      const s = this.settings;
+      return s.musicVolume > 0 || s.bassVolume > 0 || s.melodyVolume > 0 || s.beatVolume > 0 || s.ambience !== "none" && s.ambienceVolume > 0 ? s.volume : 0;
     }
-    delayTarget() {
-      return Math.min(this.dSize - 4, this.sr * 60 / this.composer.bpm * 0.75);
+    /** Points every control at the value the settings and the style ask for. */
+    aim() {
+      const s = this.settings, goal = this.goal, st = this.composer.style;
+      goal[INTENSITY] = s.intensity;
+      goal[MUSIC] = s.musicVolume;
+      goal[BASS] = s.bassVolume;
+      goal[MELODY] = s.melodyVolume;
+      goal[BEAT] = s.beatVolume;
+      goal[SPACE] = s.space;
+      goal[STEREO] = s.stereo;
+      goal[AIR] = s.ambienceVolume;
+      goal[RATE] = s.rateHz;
+      goal[TONE] = 1 - Math.exp(-TAU * 650 * Math.pow(2, s.brightness * 5) / this.sr);
+      goal[TAPE] = st.tape;
+      goal[VINYL] = st.vinyl;
+      goal[DELAY] = st.delay;
+      goal[SIZE] = st.reverb;
+      goal[TIME] = Math.min(this.dSize - 4, this.sr * 60 / this.composer.bpm * 0.75);
+      for (let i = 0; i < AMBIENCES.length; i++) goal[TEXTURES + i] = AMBIENCES[i] === s.ambience ? 1 : 0;
+    }
+    /** Plans each control over the next n frames as a straight line; slope is exactly zero once it has settled. */
+    glide(n) {
+      const now = this.now, goal = this.goal, slope = this.slope, reach = this.ramp * n;
+      const eased = 1 - Math.pow(1 - this.smooth, n), slowly = 1 - Math.pow(1 - this.smooth * 0.2, n);
+      for (let c = 0; c < CONTROLS; c++) {
+        const d = goal[c] - now[c];
+        slope[c] = (c < LINEAR ? Math.max(-reach, Math.min(reach, d)) : Math.abs(d) < 1e-7 ? d : d * (c === TIME ? slowly : eased)) / n;
+      }
+    }
+    /** Moves the controls to the end of the planned block. */
+    settle(n) {
+      const now = this.now, goal = this.goal, slope = this.slope;
+      for (let c = 0; c < CONTROLS; c++) if (slope[c] !== 0) {
+        now[c] += slope[c] * n;
+        if (Math.abs(goal[c] - now[c]) < 1e-9) now[c] = goal[c];
+      }
     }
     updateReverb() {
-      const rt60 = 1.1 + 4.6 * this.size * (0.35 + 0.65 * this.space);
+      const rt60 = 1.1 + 4.6 * this.now[SIZE] * (0.35 + 0.65 * this.now[SPACE]);
       for (let i = 0; i < 4; i++) this.fdnGain[i] = Math.pow(10, -3 * this.fdnLen[i] / (rt60 * this.sr));
     }
     setSettings(next) {
@@ -903,7 +1153,7 @@
           voice = v;
           break;
         }
-        const level = v.env * (v.releasing ? 0.5 : 1) * (v.layer === L.BASS ? 3 : 1);
+        const level = v.env * (v.stage === 2 ? 0.5 : 1) * (v.layer === L.BASS ? 3 : 1);
         if (level < quietest) {
           quietest = level;
           voice = v;
@@ -920,176 +1170,318 @@
       this.logHead = (this.logHead + 1) % 64;
       this.logTotal++;
     }
-    rampTo(current, target) {
-      const d = target - current;
-      return Math.abs(d) <= this.ramp ? target : current + (d > 0 ? this.ramp : -this.ramp);
-    }
     /** Renders stereo frames into left/right (or interleaved when right is null) starting at offset 0. */
     render(left, right, frameCount) {
-      const s = this.settings, sr = this.sr;
-      const texture = AMBIENCES.indexOf(s.ambience);
-      const allMuted = s.musicVolume === 0 && s.bassVolume === 0 && s.melodyVolume === 0 && s.beatVolume === 0 && (texture < 0 || s.ambienceVolume === 0);
-      const targetVolume = allMuted ? 0 : s.volume, toneTarget = this.toneTarget();
-      const limit = s.duration * 60 * sr, fade = Math.min(limit, s.fadeOut * sr);
-      this.composeUntil(this.frames + frameCount + Math.round(sr * 0.1));
-      const st = this.composer.style;
-      for (let n = 0; n < frameCount; n++, this.frames++) {
+      this.composeUntil(this.frames + frameCount + Math.round(this.sr * 0.1));
+      this.aim();
+      const now = this.now;
+      for (let at = 0; at < frameCount; ) {
         while (this.count > 0 && this.evTime[this.head] <= this.frames) {
           this.trigger(this.head);
           this.head = (this.head + 1) % this.cap;
           this.count--;
         }
-        this.volume = this.rampTo(this.volume, targetVolume);
-        this.intensity = this.rampTo(this.intensity, s.intensity);
-        this.rate += (s.rateHz - this.rate) * this.smooth;
-        this.tone += (toneTarget - this.tone) * this.smooth;
-        this.music = this.rampTo(this.music, s.musicVolume);
-        this.bass = this.rampTo(this.bass, s.bassVolume);
-        this.melody = this.rampTo(this.melody, s.melodyVolume);
-        this.beat = this.rampTo(this.beat, s.beatVolume);
-        this.space = this.rampTo(this.space, s.space);
-        this.stereo = this.rampTo(this.stereo, s.stereo);
-        this.ambienceVolume = this.rampTo(this.ambienceVolume, s.ambienceVolume);
-        this.tape += (st.tape - this.tape) * this.smooth;
-        this.vinyl += (st.vinyl - this.vinyl) * this.smooth;
-        this.delayMix += (st.delay - this.delayMix) * this.smooth;
-        this.size += (st.reverb - this.size) * this.smooth;
-        this.dTime += (this.delayTarget() - this.dTime) * this.smooth * 0.2;
-        for (let i = 0; i < this.textures.length; i++) this.textures[i] += ((i === texture ? 1 : 0) - this.textures[i]) * this.smooth;
-        if ((this.frames & 1023) === 0) this.updateReverb();
-        this.envelope = this.playing ? Math.min(1, this.envelope + 1 / (sr * 0.4)) : Math.max(0, this.envelope - 1 / (sr * 0.18));
-        if (this.playing) this.played++;
-        const remaining = limit - this.played, ending = fade > 0 && remaining > 0 ? remaining / fade : 0;
-        this.session = this.rampTo(this.session, fade > 0 && remaining < fade ? ending * ending : 1);
-        if (limit && remaining < sr * 0.02) this.session = Math.min(this.session, Math.max(0, remaining / (sr * 0.02)));
-        this.wow += 0.45 / sr;
-        if (this.wow >= 1) this.wow -= 1;
-        this.flutter += 6.1 / sr;
-        if (this.flutter >= 1) this.flutter -= 1;
-        const pitch = 1 + this.tape * (28e-4 * Math.sin(TAU * this.wow) + 7e-4 * Math.sin(TAU * this.flutter));
-        let padL = 0, padR = 0, melL = 0, melR = 0, bassS = 0, drumL = 0, drumR = 0;
-        for (let i = 0; i < this.voices.length; i++) {
-          const v = this.voices[i];
-          if (!v.active) continue;
-          const x = v.next(pitch);
-          if (v.layer === L.PAD || v.layer === L.ARP) {
-            padL += x * v.gl;
-            padR += x * v.gr;
-          } else if (v.layer === L.MELODY) {
-            melL += x * v.gl;
-            melR += x * v.gr;
-          } else if (v.layer === L.BASS) bassS += x;
-          else {
-            drumL += x * v.gl;
-            drumR += x * v.gr;
-          }
+        let n = Math.min(frameCount - at, BLOCK - this.frames % BLOCK);
+        if (this.count > 0) n = Math.min(n, Math.ceil(this.evTime[this.head]) - this.frames);
+        this.glide(n);
+        if (this.frames % 1024 === 0) this.updateReverb();
+        const worn = now[TAPE] > 1e-3 || now[VINYL] > 1e-3, airy = now[AIR] + this.slope[AIR] > 0 && this.textured();
+        if (worn || airy) this.drawNoise(n, worn, airy);
+        this.mixVoices(n);
+        this.mixMusic(n, worn);
+        this.mixSpace(n);
+        if (airy) this.mixAir(n);
+        this.level(n);
+        this.master(n, left, right, at);
+        this.settle(n);
+        at += n;
+        this.frames += n;
+      }
+    }
+    textured() {
+      for (let c = TEXTURES; c < CONTROLS; c++) if (this.now[c] > 1e-5 || this.goal[c] > 0) return true;
+      return false;
+    }
+    /** The shared noise source and its random events, drawn in a fixed order for the stages that use them. */
+    drawNoise(n, worn, airy) {
+      const rng = this.noiseRng, noise = this.noise, pops = this.pops, crackles = this.crackles, drips = this.drips, odds = 12e-5 * this.now[VINYL];
+      let pop = this.pop, crackle = this.crackle, drip = this.drip;
+      for (let i = 0; i < n; i++) {
+        noise[i] = rng.next() * 2 - 1;
+        if (worn) {
+          pop = pop > 1e-9 ? pop * 0.9 : 0;
+          if (rng.next() < odds) pop = rng.next() * 0.5;
+          pops[i] = pop;
         }
-        this.amPhase += this.rate / sr;
-        if (this.amPhase >= 1) this.amPhase -= 1;
-        const dip = this.intensity * 0.5 * (1 - Math.sin(TAU * this.amPhase));
-        let mL = this.pulseL.process(padL * this.music + melL * this.melody, dip);
-        let mR = this.pulseR.process(padR * this.music + melR * this.melody, dip);
-        const noise = this.noiseRng.next() * 2 - 1;
-        if (this.tape > 1e-3 || this.vinyl > 1e-3) {
-          this.pop *= 0.9;
-          if (this.noiseRng.next() < 12e-5 * this.vinyl) this.pop = this.noiseRng.next() * 0.5;
-          const grain = (noise * 6e-3 * this.tape + this.pop * 0.08 * this.vinyl) * this.music;
-          mL += grain;
-          mR += grain;
-          const drive = 1 + this.tape * 0.8;
-          mL = Math.tanh(mL * drive) / drive;
-          mR = Math.tanh(mR * drive) / drive;
-        }
-        this.lp1L += this.tone * (mL - this.lp1L);
-        this.lp2L += this.tone * (this.lp1L - this.lp2L);
-        this.lp1R += this.tone * (mR - this.lp1R);
-        this.lp2R += this.tone * (this.lp1R - this.lp2R);
-        mL = this.lp2L;
-        mR = this.lp2R;
-        const bassOut = bassS * this.bass, dL = drumL * this.beat, dR = drumR * this.beat;
-        const size = this.dSize;
-        let read = this.dWrite - this.dTime;
-        if (read < 0) read += size;
-        const i0 = Math.floor(read), frac = read - i0, i1 = (i0 + 1) % size;
-        const echoL = this.dL[i0] + (this.dL[i1] - this.dL[i0]) * frac, echoR = this.dR[i0] + (this.dR[i1] - this.dR[i0]) * frac;
-        const feedback = 0.28 + 0.32 * this.space, send = this.delayMix * (0.35 + 0.65 * this.space);
-        this.dL[this.dWrite] = this.pulseEcho.process(melL * this.melody + padL * this.music * 0.3, dip) * send + echoR * feedback;
-        this.dR[this.dWrite] = echoL * feedback;
-        this.dWrite = (this.dWrite + 1) % size;
-        let input = (mL + mR) * 0.5 + bassOut * 0.2 + (dL + dR) * 0.1 + (echoL + echoR) * 0.3;
-        const pre = this.pre[this.preIdx];
-        this.pre[this.preIdx] = input;
-        this.preIdx = (this.preIdx + 1) % this.preLen;
-        input = pre;
-        for (let a = 0; a < 2; a++) {
-          const buf = this.ap[a], idx = this.apIdx[a], delayed = buf[idx], v = input + delayed * 0.6;
-          buf[idx] = v;
-          this.apIdx[a] = (idx + 1) % this.apLen[a];
-          input = delayed - v * 0.6;
-        }
-        const o0 = this.fdn[0][this.fdnIdx[0]], o1 = this.fdn[1][this.fdnIdx[1]], o2 = this.fdn[2][this.fdnIdx[2]], o3 = this.fdn[3][this.fdnIdx[3]];
-        const sum = (o0 + o1 + o2 + o3) * 0.5, damp = 0.35 - 0.25 * s.brightness;
-        const outs = this.fdnOut;
-        outs[0] = o0;
-        outs[1] = o1;
-        outs[2] = o2;
-        outs[3] = o3;
-        for (let k = 0; k < 4; k++) {
-          this.fdnLp[k] += (1 - damp) * ((outs[k] - sum) * this.fdnGain[k] - this.fdnLp[k]);
-          this.fdn[k][this.fdnIdx[k]] = input + this.fdnLp[k];
-          this.fdnIdx[k] = (this.fdnIdx[k] + 1) % this.fdnLen[k];
-        }
-        let wetL = o0 + o2 * 0.6, wetR = o1 + o3 * 0.6;
-        for (let a = 2; a < 4; a++) {
-          const buf = this.ap[a], idx = this.apIdx[a], src = a === 2 ? wetL : wetR, delayed = buf[idx], v = src + delayed * 0.5;
-          buf[idx] = v;
-          this.apIdx[a] = (idx + 1) % this.apLen[a];
-          if (a === 2) wetL = delayed - v * 0.5;
-          else wetR = delayed - v * 0.5;
-        }
-        const wet = this.space * (0.35 + 0.45 * this.size);
-        let air = 0, airR = 0;
-        if (this.ambienceVolume > 0 && (texture >= 0 || this.textures[0] + this.textures[1] + this.textures[2] + this.textures[3] + this.textures[4] + this.textures[5] + this.textures[6] + this.textures[7] > 1e-4)) {
-          const tx = this.textures, seconds = this.frames / sr;
-          this.brown = 0.997 * this.brown + 0.035 * noise;
-          this.slow = 0.98 * this.slow + 0.02 * noise;
-          this.mid = 0.85 * this.mid + 0.15 * noise;
-          this.fast = 0.5 * this.fast + 0.5 * noise;
-          const pink = this.slow * 2.5 + this.mid * 0.8 + this.fast * 0.3 + noise * 0.08;
-          this.crackle *= 0.985;
-          if (this.noiseRng.next() < 7e-4) this.crackle = 0.3 + this.noiseRng.next() * 0.7;
-          this.drip *= 0.993;
-          if (this.noiseRng.next() < 9e-4) this.drip = this.noiseRng.next();
-          if ((this.frames & 255) === 0) {
-            this.windF.set(sr, 400 + 500 * (0.5 + 0.5 * Math.sin(seconds * 0.37) * Math.sin(seconds * 0.11)), 1.6);
-            this.streamF.set(sr, 600 + this.noiseRng.next() * 1400, 7);
-          }
-          const wind = this.windF.run(noise) * (0.5 + 0.5 * Math.sin(seconds * Math.PI / 5) ** 2) * 2;
-          const stream = this.streamF.run(noise) * 1.8 + this.mid * 0.3;
-          const swell = Math.sin(seconds * Math.PI / 9);
-          const cycle = seconds * 1.1 % 1, chirp = cycle < 0.3 ? Math.sin(TAU * 4300 * seconds) * Math.max(0, Math.sin(TAU * cycle * 23)) * (0.5 + 0.5 * Math.sin(seconds * 0.23)) : 0;
-          const value = tx[0] * (noise * 0.35 + this.fast * 0.2 + this.drip * noise * 0.55) + tx[1] * stream + tx[2] * pink * (0.2 + 0.8 * swell * swell) + tx[3] * wind + tx[4] * (this.brown * 0.5 + noise * this.crackle) + tx[5] * (chirp * 0.18 + this.slow * 0.6) + tx[6] * this.brown * 2.5 + tx[7] * pink;
-          this.ambL += 0.35 * (Math.tanh(value) * this.ambienceVolume * 0.28 - this.ambL);
-          this.ambR += 0.35 * (Math.tanh(value * (1 - 0.3 * tx[2]) + this.mid * 0.2 * (tx[0] + tx[3])) * this.ambienceVolume * 0.28 - this.ambR);
-          air = this.ambL;
-          airR = this.ambR;
-        }
-        let L0 = mL + bassOut + dL + wetL * wet + air, R0 = mR + bassOut + dR + wetR * wet + airR;
-        const midS = (L0 + R0) * 0.5, side = (L0 - R0) * 0.5 * this.stereo;
-        L0 = midS + side;
-        R0 = midS - side;
-        const peak = Math.max(Math.abs(L0), Math.abs(R0));
-        this.limit = peak * this.limit > 0.7 ? 0.7 / peak : Math.min(1, this.limit + 2e-5);
-        const gain = this.volume * this.envelope * this.session * 0.9;
-        const outL = gain === 0 ? 0 : Math.tanh(L0 * this.limit) * gain, outR = gain === 0 ? 0 : Math.tanh(R0 * this.limit) * gain;
-        if (right) {
-          left[n] = outL;
-          right[n] = outR;
-        } else {
-          left[n * 2] = outL;
-          left[n * 2 + 1] = outR;
+        if (airy) {
+          crackle *= 0.985;
+          if (rng.next() < 7e-4) crackle = 0.3 + rng.next() * 0.7;
+          crackles[i] = crackle;
+          drip *= 0.993;
+          if (rng.next() < 9e-4) drip = rng.next();
+          drips[i] = drip;
+          if ((this.frames + i) % 256 === 0) this.gurgle = 600 + rng.next() * 1400;
         }
       }
+      this.pop = pop;
+      this.crackle = crackle;
+      this.drip = drip;
+    }
+    /** Tape wow and flutter, then every sounding voice into the bus of its layer. */
+    mixVoices(n) {
+      const pitch = this.pitch, step = 1 / this.sr, slope = this.slope[TAPE];
+      let tape = this.now[TAPE], wow = this.wow, flutter = this.flutter;
+      if (tape !== 0 || slope !== 0) {
+        for (let i = 0; i < n; i++) {
+          tape += slope;
+          wow = wrap(wow + 0.45 * step);
+          flutter = wrap(flutter + 6.1 * step);
+          pitch[i] = 1 + tape * (28e-4 * sine(wow) + 7e-4 * sine(flutter));
+        }
+        this.warped = true;
+      } else {
+        wow = wrap(wow + n * 0.45 * step);
+        flutter = wrap(flutter + n * 6.1 * step);
+        if (this.warped) {
+          pitch.fill(1);
+          this.warped = false;
+        }
+      }
+      this.wow = wow;
+      this.flutter = flutter;
+      this.padL.fill(0);
+      this.padR.fill(0);
+      this.melL.fill(0);
+      this.melR.fill(0);
+      this.bassM.fill(0);
+      this.drumL.fill(0);
+      this.drumR.fill(0);
+      for (let i = 0; i < this.voices.length; i++) {
+        const v = this.voices[i];
+        if (v.active) v.render(n, pitch, this.lefts[v.layer], this.rights[v.layer]);
+      }
+    }
+    /** Chords, arpeggios and melody: levels, rhythmic pulse, tape wear and tone. The mix stays in padL/padR, the echo's share in send. */
+    mixMusic(n, worn) {
+      const { now, slope, padL, padR, melL, melR, send, dip } = this, step = 1 / this.sr;
+      const dMusic = slope[MUSIC], dMelody = slope[MELODY], dDepth = slope[INTENSITY], dRate = slope[RATE], dTone = slope[TONE];
+      let music = now[MUSIC], melody = now[MELODY], depth = now[INTENSITY], rate = now[RATE], phase = this.amPhase;
+      for (let i = 0; i < n; i++) {
+        music += dMusic;
+        melody += dMelody;
+        depth += dDepth;
+        rate += dRate;
+        const chords = padL[i] * music, tune = melL[i] * melody;
+        send[i] = tune + chords * 0.3 + FLOOR;
+        padL[i] = chords + tune + FLOOR;
+        padR[i] = padR[i] * music + melR[i] * melody + FLOOR;
+        phase = wrap(phase + rate * step);
+        dip[i] = depth * 0.5 * (1 - sine(phase));
+      }
+      this.amPhase = phase;
+      this.pulseL.process(padL, dip, n);
+      this.pulseR.process(padR, dip, n);
+      this.pulseEcho.process(send, dip, n);
+      if (worn) {
+        const { noise, pops } = this, dTape = slope[TAPE], dVinyl = slope[VINYL];
+        let tape = now[TAPE], vinyl = now[VINYL];
+        music = now[MUSIC];
+        for (let i = 0; i < n; i++) {
+          tape += dTape;
+          vinyl += dVinyl;
+          music += dMusic;
+          const grain = (noise[i] * 6e-3 * tape + pops[i] * 0.08 * vinyl) * music, drive = 1 + tape * 0.8, undo = 1 / drive;
+          padL[i] = soft((padL[i] + grain) * drive) * undo;
+          padR[i] = soft((padR[i] + grain) * drive) * undo;
+        }
+      }
+      let tone = now[TONE], lp1L = this.lp1L, lp2L = this.lp2L, lp1R = this.lp1R, lp2R = this.lp2R;
+      for (let i = 0; i < n; i++) {
+        tone += dTone;
+        lp1L += tone * (padL[i] - lp1L);
+        lp2L += tone * (lp1L - lp2L);
+        padL[i] = lp2L;
+        lp1R += tone * (padR[i] - lp1R);
+        lp2R += tone * (lp1R - lp2R);
+        padR[i] = lp2R;
+      }
+      this.lp1L = lp1L;
+      this.lp2L = lp2L;
+      this.lp1R = lp1R;
+      this.lp2R = lp2R;
+    }
+    /** Bass and drum levels, the tempo-synced ping-pong delay and the reverb. */
+    mixSpace(n) {
+      const { now, slope, padL, padR, bassM, drumL, drumR, send, dL, dR, dSize, wetL, wetR } = this;
+      const dBass = slope[BASS], dBeat = slope[BEAT], dSpace = slope[SPACE], dMix = slope[DELAY], dTime = slope[TIME];
+      let bass = now[BASS], beat = now[BEAT], space = now[SPACE], mix = now[DELAY], time = now[TIME], write = this.dWrite;
+      for (let i = 0; i < n; i++) {
+        bass += dBass;
+        beat += dBeat;
+        space += dSpace;
+        mix += dMix;
+        time += dTime;
+        bassM[i] *= bass;
+        drumL[i] *= beat;
+        drumR[i] *= beat;
+        let read = write - time;
+        if (read < 0) read += dSize;
+        const at = Math.floor(read), next = at + 1 === dSize ? 0 : at + 1, frac = read - at, feedback = 0.28 + 0.32 * space;
+        const echoL = dL[at] + (dL[next] - dL[at]) * frac, echoR = dR[at] + (dR[next] - dR[at]) * frac;
+        dL[write] = send[i] * mix * (0.35 + 0.65 * space) + echoR * feedback;
+        dR[write] = echoL * feedback;
+        if (++write === dSize) write = 0;
+        wetL[i] = (padL[i] + padR[i]) * 0.5 + bassM[i] * 0.2 + (drumL[i] + drumR[i]) * 0.1 + (echoL + echoR) * 0.3;
+      }
+      this.dWrite = write;
+      const pre = this.pre;
+      let p = this.preIdx;
+      for (let i = 0; i < n; i++) {
+        const held = pre[p];
+        pre[p] = wetL[i];
+        wetL[i] = held;
+        if (++p === pre.length) p = 0;
+      }
+      this.preIdx = p;
+      this.diffuse(0, wetL, 0.6, n);
+      this.diffuse(1, wetL, 0.6, n);
+      const [f0, f1, f2, f3] = this.fdn, idx = this.fdnIdx, lp = this.fdnLp, [g0, g1, g2, g3] = this.fdnGain, keep = 0.65 + 0.25 * this.settings.brightness;
+      let [i0, i1, i2, i3] = idx, [l0, l1, l2, l3] = lp;
+      for (let i = 0; i < n; i++) {
+        const x = wetL[i], o0 = f0[i0], o1 = f1[i1], o2 = f2[i2], o3 = f3[i3], sum = (o0 + o1 + o2 + o3) * 0.5;
+        l0 += keep * ((o0 - sum) * g0 - l0);
+        f0[i0] = x + l0;
+        if (++i0 === f0.length) i0 = 0;
+        l1 += keep * ((o1 - sum) * g1 - l1);
+        f1[i1] = x + l1;
+        if (++i1 === f1.length) i1 = 0;
+        l2 += keep * ((o2 - sum) * g2 - l2);
+        f2[i2] = x + l2;
+        if (++i2 === f2.length) i2 = 0;
+        l3 += keep * ((o3 - sum) * g3 - l3);
+        f3[i3] = x + l3;
+        if (++i3 === f3.length) i3 = 0;
+        wetL[i] = o0 + o2 * 0.6;
+        wetR[i] = o1 + o3 * 0.6;
+      }
+      idx[0] = i0;
+      idx[1] = i1;
+      idx[2] = i2;
+      idx[3] = i3;
+      lp[0] = l0;
+      lp[1] = l1;
+      lp[2] = l2;
+      lp[3] = l3;
+      this.diffuse(2, wetL, 0.5, n);
+      this.diffuse(3, wetR, 0.5, n);
+    }
+    /** Runs x through all-pass number k in place. */
+    diffuse(k, x, gain, n) {
+      const ring = this.ap[k];
+      let at = this.apIdx[k];
+      for (let i = 0; i < n; i++) {
+        const held = ring[at], v = x[i] + held * gain;
+        ring[at] = v;
+        x[i] = held - v * gain;
+        if (++at === ring.length) at = 0;
+      }
+      this.apIdx[k] = at;
+    }
+    /** Generated atmosphere. It joins the drum bus after the reverb has taken its share, so it stays dry. */
+    mixAir(n) {
+      const { now, slope, goal, noise, crackles, drips, drumL, drumR, windF, streamF, sr } = this, dAir = slope[AIR];
+      const heard = (k) => now[TEXTURES + k] > 0 || goal[TEXTURES + k] > 0, share = (k, i) => now[TEXTURES + k] + slope[TEXTURES + k] * (i + 1);
+      const rain = heard(0), stream = heard(1), ocean = heard(2), wind = heard(3), fire = heard(4), night = heard(5), browns = heard(6), pinks = heard(7);
+      if (this.frames % 256 === 0) {
+        const t = this.frames / sr / TAU;
+        windF.set(sr, 400 + 500 * (0.5 + 0.5 * sine(t * 0.37) * sine(t * 0.11)), 1.6);
+        streamF.set(sr, this.gurgle, 7);
+      }
+      let { brown, slow, mid, fast, ambL, ambR } = this, volume = now[AIR];
+      for (let i = 0; i < n; i++) {
+        const x = noise[i], t = (this.frames + i) / sr;
+        volume += dAir;
+        brown = 0.997 * brown + 0.035 * x;
+        slow = 0.98 * slow + 0.02 * x;
+        mid = 0.85 * mid + 0.15 * x;
+        fast = 0.5 * fast + 0.5 * x;
+        const pink = slow * 2.5 + mid * 0.8 + fast * 0.3 + x * 0.08;
+        let value = 0;
+        if (rain) value += share(0, i) * (x * 0.35 + fast * 0.2 + drips[i] * x * 0.55);
+        if (stream) value += share(1, i) * (streamF.run(x) * 1.8 + mid * 0.3);
+        if (ocean) {
+          const swell = sine(t / 18);
+          value += share(2, i) * pink * (0.2 + 0.8 * swell * swell);
+        }
+        if (wind) {
+          const gust = sine(t / 10);
+          value += share(3, i) * windF.run(x) * (1 + gust * gust);
+        }
+        if (fire) value += share(4, i) * (brown * 0.5 + x * crackles[i]);
+        if (night) {
+          const cycle = t * 1.1 - Math.floor(t * 1.1), chirp = cycle < 0.3 ? sine(4300 * t) * Math.max(0, sine(cycle * 23)) * (0.5 + 0.5 * sine(t * 0.23 / TAU)) : 0;
+          value += share(5, i) * (chirp * 0.18 + slow * 0.6);
+        }
+        if (browns) value += share(6, i) * brown * 2.5;
+        if (pinks) value += share(7, i) * pink;
+        ambL += 0.35 * (soft(value) * volume * 0.28 - ambL);
+        ambR += 0.35 * (soft(value * (1 - 0.3 * share(2, i)) + mid * 0.2 * (share(0, i) + share(3, i))) * volume * 0.28 - ambR);
+        drumL[i] += ambL;
+        drumR[i] += ambR;
+      }
+      this.brown = brown;
+      this.slow = slow;
+      this.mid = mid;
+      this.fast = fast;
+      this.ambL = ambL;
+      this.ambR = ambR;
+    }
+    /** Master volume, the play/pause envelope and the end of a timed session, exact for every frame. */
+    level(n) {
+      const s = this.settings, sr = this.sr, gain = this.gain, ramp = this.ramp, rise = 1 / (sr * 0.4), fall = 1 / (sr * 0.18);
+      const target = this.loudness(), limit = s.duration * 60 * sr, fade = Math.min(limit, s.fadeOut * sr), click = sr * 0.02;
+      let volume = this.volume, envelope = this.envelope, session = this.session, played = this.played;
+      if (volume === target && envelope === (this.playing ? 1 : 0) && session === 1 && (!limit || limit - played - n > Math.max(fade, click))) {
+        gain.fill(volume * envelope * 0.9, 0, n);
+        if (this.playing) this.played += n;
+        return;
+      }
+      const toward = (from, to) => Math.abs(to - from) <= ramp ? to : from + (to > from ? ramp : -ramp);
+      for (let i = 0; i < n; i++) {
+        volume = toward(volume, target);
+        envelope = this.playing ? Math.min(1, envelope + rise) : Math.max(0, envelope - fall);
+        if (this.playing) played++;
+        const remaining = limit - played, ending = fade > 0 && remaining > 0 ? remaining / fade : 0;
+        session = toward(session, fade > 0 && remaining < fade ? ending * ending : 1);
+        if (limit && remaining < click) session = Math.min(session, Math.max(0, remaining / click));
+        gain[i] = volume * envelope * session * 0.9;
+      }
+      this.volume = volume;
+      this.envelope = envelope;
+      this.session = session;
+      this.played = played;
+    }
+    /** Sums the buses, sets the stereo width and limits into the host's buffers from frame `at`. */
+    master(n, left, right, at) {
+      const { now, slope, padL, padR, bassM, drumL, drumR, wetL, wetR, gain } = this, dSpace = slope[SPACE], dSize = slope[SIZE], dStereo = slope[STEREO];
+      let space = now[SPACE], size = now[SIZE], stereo = now[STEREO], limit = this.limit;
+      for (let i = 0; i < n; i++) {
+        space += dSpace;
+        size += dSize;
+        stereo += dStereo;
+        const wet = space * (0.35 + 0.45 * size), l = padL[i] + bassM[i] + drumL[i] + wetL[i] * wet, r = padR[i] + bassM[i] + drumR[i] + wetR[i] * wet;
+        const mid = (l + r) * 0.5, side = (l - r) * 0.5 * stereo, L0 = mid + side, R0 = mid - side, peak = Math.max(Math.abs(L0), Math.abs(R0));
+        limit = peak * limit > 0.7 ? 0.7 / peak : Math.min(1, limit + 2e-5);
+        const g = gain[i], outL = g === 0 ? 0 : soft(L0 * limit) * g, outR = g === 0 ? 0 : soft(R0 * limit) * g;
+        if (right) {
+          left[at + i] = outL;
+          right[at + i] = outR;
+        } else {
+          left[(at + i) * 2] = outL;
+          left[(at + i) * 2 + 1] = outR;
+        }
+      }
+      this.limit = limit;
     }
     /** Note-ons since `since` (a running total), oldest first: [time, midi, layer, velocity, length]×n. */
     recentNotes(since) {

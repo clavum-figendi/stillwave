@@ -2,10 +2,10 @@ package net.stillwave.audio;
 
 import java.util.Arrays;
 import static net.stillwave.audio.Composer.*;
+import static net.stillwave.audio.Wave.*;
 
 /** One synthesizer voice: a port of Voice in web/js/engine/synth.js. Preallocated; start() never allocates. */
 final class Voice {
-    private static final double TAU = Math.PI * 2;
     // attack s, decay time-constant s, sustain level, release s (to -60 dB), gain
     static final double[][] ENV = {
         {1.2, 3, .8, 2.5, .5}, {1.5, 3, .8, 3, .5}, {1.8, 4, .75, 3, .32}, {1.2, 3, .7, 3, .42}, {.08, 2, .85, .6, .3},
@@ -16,26 +16,25 @@ final class Voice {
     };
     private final double sr;
     final Rng rng = new Rng(1);
+    // Block-sized scratch buffers shared by all voices of one generator: envelope, signal and an auxiliary.
+    private final double[] shape, out, aux;
     private final double[] ph = new double[6], inc = new double[6], amp = new double[6], coef = new double[6];
     private final Svf f1 = new Svf(), f2 = new Svf(), f3 = new Svf();
     private final float[] ks;
-    boolean active, releasing;
+    boolean active;
     int inst, layer, stage;
     long t, length;
     double freq, gain, attack, decay, sustain, release, env, gl, gr, bright, y, delay, damp, lfo;
     private int write;
 
-    Voice(double sampleRate) { sr = sampleRate; ks = new float[(int) Math.ceil(sampleRate / 25) + 4]; }
-
-    static double blep(double p, double dt) {
-        double v = 2 * p - 1;
-        if (p < dt) { double x = p / dt; v -= x + x - x * x - 1; } else if (p > 1 - dt) { double x = (p - 1) / dt; v -= x * x + x + x + 1; }
-        return v;
+    Voice(double sampleRate, double[] shape, double[] out, double[] aux) {
+        sr = sampleRate; this.shape = shape; this.out = out; this.aux = aux;
+        ks = new float[(int) Math.ceil(sampleRate / 60) + 4]; // the lowest note is C2, 65 Hz
     }
 
     void start(int inst, int layer, int midi, double velocity, long length, double pan, long seed, double brightness) {
         double[] e = ENV[inst];
-        this.inst = inst; this.layer = layer; active = true; t = 0; this.length = length; releasing = false;
+        this.inst = inst; this.layer = layer; active = true; t = 0; this.length = length;
         freq = 440 * Math.pow(2, (midi - 69) / 12.0);
         gain = velocity * e[4];
         attack = 1 / Math.max(1, e[0] * sr); decay = Math.exp(-1 / (e[1] * sr)); sustain = e[2];
@@ -56,13 +55,9 @@ final class Voice {
                 coef[n - 1] = Math.exp(-d * (1 + .55 * (n - 1)) / sr);
             }
         } else if (inst == PLUCK) {
-            int size = ks.length;
-            delay = Math.min(size - 3, Math.max(2, sr / f - .5));
-            Arrays.fill(ks, 0);
-            double smooth = 0, a = .06 + (.15 + .45 * brightness) * Math.min(1, f / 600);
-            int filled = (int) Math.ceil(delay) + 1;
-            for (int i = 0; i < filled; i++) { smooth += a * ((rng.next() * 2 - 1) - smooth); ks[i] = (float) smooth; }
-            write = filled;
+            double a = .06 + (.15 + .45 * brightness) * Math.min(1, f / 600), smooth = 0;
+            delay = Math.min(ks.length - 3, Math.max(2, sr / f - .5)); write = (int) Math.ceil(delay) + 1;
+            for (int i = 0; i < write; i++) { smooth += a * (noise() - smooth); ks[i] = (float) smooth; }
             damp = .4985 + .0012 * brightness - Math.min(.004, f / 400000);
         } else if (inst == SNARE) f1.set(sr, 1800, .8);
         else if (inst == HAT) f1.set(sr, 7200, .7);
@@ -75,70 +70,265 @@ final class Voice {
     }
 
     private double noise() { return rng.next() * 2 - 1; }
+    /** exp(-rate × seconds) after that many frames. Tones start from it and advance by the constant fade(rate, 1). */
+    private double fade(double rate, long frames) { return Math.exp(-rate * frames / sr); }
 
-    /** One mono sample; pitch is the global tape wow multiplier. */
-    double next(double pitch) {
-        double f = freq, time = t / sr;
-        if (!releasing && t >= length) { releasing = true; stage = 2; }
-        if (stage == 0) { env += attack; if (env >= 1) { env = 1; stage = 1; } }
-        else if (stage == 1) env = sustain + (env - sustain) * decay;
-        else env *= release;
-        if ((stage == 2 || sustain == 0) && env < 1e-5 && t > 64) { active = false; return 0; }
-        t++;
-        double dt = f * (inst <= GLASS ? pitch : 1) / sr, s;
-        switch (inst) {
-            case SINE: ph[0] = (ph[0] + dt) % 1; s = Math.sin(TAU * ph[0]) + .12 * Math.sin(2 * TAU * ph[0]); break;
-            case TRI: { ph[0] = (ph[0] + dt) % 1; double x = TAU * ph[0]; s = .81 * (Math.sin(x) - Math.sin(3 * x) / 9 + Math.sin(5 * x) / 25 - Math.sin(7 * x) / 49); break; }
-            case WARM:
-                ph[0] = (ph[0] + dt * 1.0025) % 1; ph[1] = (ph[1] + dt * .9975) % 1; ph[2] = (ph[2] + dt * .5) % 1;
-                s = f1.run(.5 * (blep(ph[0], dt) + blep(ph[1], dt)) + .3 * Math.sin(TAU * ph[2])); break;
-            case FMPAD: { ph[0] = (ph[0] + dt) % 1; ph[1] = (ph[1] + dt * 2) % 1; double index = .45 + .7 * Math.exp(-time * .6) * (.5 + bright); s = Math.sin(TAU * ph[0] + index * Math.sin(TAU * ph[1])); break; }
-            case ORGAN: { ph[0] = (ph[0] + dt) % 1; double x = TAU * ph[0]; s = (Math.sin(x) + .5 * Math.sin(2 * x) + .28 * Math.sin(3 * x) + .14 * Math.sin(4 * x) * bright + .07 * Math.sin(6 * x) * bright) / 1.7; break; }
-            case EPIANO: {
-                ph[0] = (ph[0] + dt) % 1; ph[1] = (ph[1] + dt * 14) % 1; double index = (1.6 * (.4 + .6 * bright)) * Math.exp(-time * 2.6) + .22;
-                s = Math.sin(TAU * ph[0] + index * Math.sin(TAU * ph[0])) + .07 * Math.exp(-time * 22) * Math.sin(TAU * ph[1]); break;
+    /** Writes the next envelope values and returns how many there are: fewer than n once the voice falls silent. */
+    private int envelope(int n) {
+        double[] shape = this.shape;
+        double env = this.env;
+        int i = 0;
+        while (i < n) {
+            if (t >= length) stage = 2;
+            int from = i, end = stage == 2 ? n : (int) Math.min(n, i + length - t);
+            if (stage == 0) {
+                while (i < end && env < 1) shape[i++] = env = Math.min(1, env + attack);
+                if (env == 1) stage = 1;
+            } else { // decay and release both shrink the distance to a floor by a constant factor
+                double floor = stage == 2 ? 0 : sustain, factor = stage == 2 ? release : decay, least = floor == 0 && t > 64 ? 1e-5 : 0, rest = env - floor;
+                while (i < end && (rest *= factor) >= least) shape[i++] = floor + rest;
+                env = floor + rest;
+                if (i < end) { active = false; break; }
             }
-            case BELL: ph[0] = (ph[0] + dt) % 1; ph[1] = (ph[1] + dt * 3.5) % 1; ph[2] = (ph[2] + dt * 2.76) % 1; s = Math.sin(TAU * ph[0] + 1.5 * Math.exp(-time * 1.2) * Math.sin(TAU * ph[1])) + .22 * Math.exp(-time * 2.5) * Math.sin(TAU * ph[2]); break;
-            case PLUCK: {
-                int size = ks.length;
-                double read = write - delay; if (read < 0) read += size;
-                int i0 = (int) Math.floor(read);
-                double frac = read - i0, a = ks[i0 % size], b = ks[(i0 + 1) % size], yy = a + (b - a) * frac, out = (yy + y) * damp;
-                y = yy; ks[write] = (float) out; write = (write + 1) % size;
-                s = yy * 1.6; break;
-            }
-            case PIANO:
-                s = 0;
-                for (int n = 0; n < 6; n++) { ph[n] = (ph[n] + inc[n] * pitch) % 1; amp[n] *= coef[n]; s += amp[n] * Math.sin(TAU * ph[n]); }
-                if (t < sr * .006) s += noise() * .05 * bright * (1 - t / (sr * .006)); break;
-            case MALLET: ph[0] = (ph[0] + dt) % 1; ph[1] = (ph[1] + dt * 4.07) % 1; s = Math.sin(TAU * ph[0]) + .35 * Math.exp(-time * 14) * Math.sin(TAU * ph[1]); if (t < sr * .003) s += f1.run(noise()) * .25; break;
-            case CHOIR: {
-                ph[0] = (ph[0] + dt * 1.003) % 1; ph[1] = (ph[1] + dt * .997) % 1;
-                if ((t & 63) == 1) { double m = .5 + .5 * Math.sin(TAU * (lfo + time * .07)); f1.set(sr, 800 - 350 * m, 6); f2.set(sr, 1150 - 350 * m, 7); f3.set(sr, 2900 - 120 * m, 9); }
-                double src = blep(ph[0], dt) + blep(ph[1], dt);
-                f1.run(src); f2.run(src); f3.run(src);
-                s = (f1.band + .6 * f2.band + .25 * f3.band) * .9; break;
-            }
-            case FLUTE: {
-                double vibrato = 1 + .0045 * Math.sin(TAU * (5.2 * time + lfo)) * Math.min(1, time / .7);
-                ph[0] = (ph[0] + dt * vibrato) % 1; double x = TAU * ph[0];
-                s = Math.sin(x) + .18 * Math.sin(2 * x) + .06 * Math.sin(3 * x) + .1 * f1.run(noise()); break;
-            }
-            case BASS: { ph[0] = (ph[0] + dt) % 1; double x = TAU * ph[0]; s = Math.sin(x) + (.18 + .25 * bright) * Math.sin(2 * x) + .06 * Math.sin(3 * x); break; }
-            case SUB: ph[0] = (ph[0] + dt) % 1; s = Math.sin(TAU * ph[0]) + .06 * Math.sin(2 * TAU * ph[0]); break;
-            case SYNTH:
-                ph[0] = (ph[0] + dt) % 1; ph[1] = (ph[1] + dt * 1.006) % 1;
-                if ((t & 15) == 1) f1.set(sr, f * (1.2 + (3 + 9 * bright) * Math.exp(-time * 9)), 1.4);
-                s = f1.run(.5 * (blep(ph[0], dt) + blep(ph[1], dt))); break;
-            case GLASS: ph[0] = (ph[0] + dt) % 1; ph[1] = (ph[1] + dt * 2.76) % 1; ph[2] = (ph[2] + dt * 5.4) % 1; s = Math.sin(TAU * ph[0]) + .3 * Math.exp(-time * 3) * Math.sin(TAU * ph[1]) + .12 * Math.exp(-time * 6) * Math.sin(TAU * ph[2]); break;
-            case KICK: ph[0] = (ph[0] + (44 + 80 * Math.exp(-time * 30)) / sr) % 1; s = Math.sin(TAU * ph[0]) + (t < sr * .002 ? noise() * .2 : 0); break;
-            case SNARE: s = f1.run(noise()) * 1.4 * Math.exp(-time * 4) + .4 * Math.exp(-time * 35) * Math.sin(TAU * 190 * time); break;
-            case HAT: f1.run(noise()); s = f1.high; break;
-            case SHAKER: f1.run(noise()); s = f1.band * 1.5; break;
-            case RIM: f1.run(noise()); s = .6 * Math.sin(TAU * 820 * time) * Math.exp(-time * 70) + f1.band * .8; break;
-            case BRUSH: s = f1.run(noise()); break;
-            default: s = 0;
+            t += i - from;
         }
-        return s * env * gain;
+        this.env = env;
+        return i;
+    }
+
+    /** Adds n frames to a stereo bus, or to left alone when right is null; pitch is the tape wow multiplier per frame. */
+    void render(int n, double[] pitch, double[] left, double[] right) {
+        long start = t;
+        int count = envelope(n);
+        if (count == 0) return;
+        tone(count, start, pitch);
+        double[] out = this.out, shape = this.shape;
+        double gain = this.gain, l = gain * gl, r = gain * gr;
+        if (right != null) for (int i = 0; i < count; i++) { double x = out[i] * shape[i]; left[i] += x * l; right[i] += x * r; }
+        else for (int i = 0; i < count; i++) left[i] += out[i] * shape[i] * gain;
+    }
+
+    /** Writes n raw samples to out, beginning start frames into the note. One small method per instrument keeps the JITs happy. */
+    private void tone(int n, long start, double[] pitch) {
+        switch (inst) {
+            case SINE: sineTone(n, pitch, .24); break;
+            case TRI: triangle(n, pitch); break;
+            case WARM: warm(n, pitch); break;
+            case FMPAD: fmPad(n, start, pitch); break;
+            case ORGAN: organ(n, pitch); break;
+            case EPIANO: ePiano(n, start, pitch); break;
+            case BELL: bell(n, start, pitch); break;
+            case PLUCK: pluck(n); break;
+            case PIANO: piano(n, start, pitch); break;
+            case MALLET: mallet(n, start, pitch); break;
+            case CHOIR: choir(n, start, pitch); break;
+            case FLUTE: flute(n, start, pitch); break;
+            case BASS: bass(n, pitch); break;
+            case SUB: sineTone(n, pitch, .12); break;
+            case SYNTH: synth(n, start, pitch); break;
+            case GLASS: glass(n, start, pitch); break;
+            case KICK: kick(n, start); break;
+            case SNARE: snare(n, start); break;
+            case HAT: for (int i = 0; i < n; i++) { f1.run(noise()); out[i] = f1.high; } break;
+            case SHAKER: for (int i = 0; i < n; i++) { f1.run(noise()); out[i] = f1.band * 1.5; } break;
+            case RIM: rim(n, start); break;
+            case BRUSH: for (int i = 0; i < n; i++) out[i] = f1.run(noise()); break;
+            default: Arrays.fill(out, 0, n, 0);
+        }
+    }
+    // Whole-number harmonics are polynomials in the sine and cosine of the fundamental.
+    private void sineTone(int n, double[] pitch, double second) {
+        double[] out = this.out;
+        double step = freq / sr, a = ph[0];
+        for (int i = 0; i < n; i++) { a = wrap(a + step * pitch[i]); out[i] = sine(a) * (1 + second * cosine(a)); }
+        ph[0] = a;
+    }
+    private void triangle(int n, double[] pitch) {
+        double[] out = this.out;
+        double step = freq / sr, a = ph[0];
+        for (int i = 0; i < n; i++) {
+            a = wrap(a + step * pitch[i]);
+            double s = sine(a), z = s * s;
+            out[i] = .81 * s * (1 - 1 / 3.0 + 1 / 5.0 - 1 / 7.0 + z * (4 / 9.0 - 20 / 25.0 + 56 / 49.0 + z * (16 / 25.0 - 112 / 49.0 + z * (64 / 49.0))));
+        }
+        ph[0] = a;
+    }
+    private void warm(int n, double[] pitch) {
+        double[] out = this.out;
+        double step = freq / sr, a = ph[0], b = ph[1], c = ph[2];
+        for (int i = 0; i < n; i++) {
+            double dt = step * pitch[i];
+            a = wrap(a + dt * 1.0025); b = wrap(b + dt * .9975); c = wrap(c + dt * .5);
+            out[i] = .5 * (blep(a, dt) + blep(b, dt)) + .3 * sine(c);
+        }
+        ph[0] = a; ph[1] = b; ph[2] = c;
+        f1.lowpass(out, 0, n);
+    }
+    private void fmPad(int n, long start, double[] pitch) {
+        double[] out = this.out;
+        double step = freq / sr, k = fade(.6, 1), depth = .7 * (.5 + bright), a = ph[0], b = ph[1], e = fade(.6, start);
+        for (int i = 0; i < n; i++, e *= k) {
+            double dt = step * pitch[i];
+            a = wrap(a + dt); b = wrap(b + dt * 2);
+            out[i] = sine(a + (.45 + depth * e) / TAU * sine(b));
+        }
+        ph[0] = a; ph[1] = b;
+    }
+    private void organ(int n, double[] pitch) {
+        double[] out = this.out;
+        double step = freq / sr, bright = this.bright, a = ph[0];
+        for (int i = 0; i < n; i++) {
+            a = wrap(a + step * pitch[i]);
+            double s = sine(a), c = cosine(a), z = s * s, s3 = s * (3 - 4 * z), c3 = c * (1 - 4 * z);
+            out[i] = (s + s * c + .28 * s3 + bright * (.56 * s * c * (1 - 2 * z) + .14 * s3 * c3)) / 1.7;
+        }
+        ph[0] = a;
+    }
+    private void ePiano(int n, long start, double[] pitch) {
+        double[] out = this.out;
+        double step = freq / sr, k = fade(2.6, 1), tine = fade(22, 1), depth = 1.6 * (.4 + .6 * bright), a = ph[0], b = ph[1], e = fade(2.6, start), g = fade(22, start);
+        for (int i = 0; i < n; i++, e *= k, g *= tine) {
+            double dt = step * pitch[i];
+            a = wrap(a + dt); b = wrap(b + dt * 14);
+            out[i] = sine(a + (depth * e + .22) / TAU * sine(a)) + .07 * g * sine(b);
+        }
+        ph[0] = a; ph[1] = b;
+    }
+    private void bell(int n, long start, double[] pitch) {
+        double[] out = this.out;
+        double step = freq / sr, k = fade(1.2, 1), upper = fade(2.5, 1), a = ph[0], b = ph[1], c = ph[2], e = fade(1.2, start), g = fade(2.5, start);
+        for (int i = 0; i < n; i++, e *= k, g *= upper) {
+            double dt = step * pitch[i];
+            a = wrap(a + dt); b = wrap(b + dt * 3.5); c = wrap(c + dt * 2.76);
+            out[i] = sine(a + 1.5 / TAU * e * sine(b)) + .22 * g * sine(c);
+        }
+        ph[0] = a; ph[1] = b; ph[2] = c;
+    }
+    /** Karplus-Strong: the read head trails the write head by a constant, fractional delay. */
+    private void pluck(int n) {
+        double[] out = this.out;
+        float[] ks = this.ks;
+        int size = ks.length, write = this.write;
+        double damp = this.damp, y = this.y, read = write - delay;
+        if (read < 0) read += size;
+        int at = (int) Math.floor(read);
+        double frac = read - at, from = ks[at];
+        for (int i = 0; i < n; i++) {
+            if (++at == size) at = 0;
+            double to = ks[at], x = from + (to - from) * frac;
+            ks[write] = (float) ((x + y) * damp);
+            if (++write == size) write = 0;
+            y = x; from = to; out[i] = x * 1.6;
+        }
+        this.write = write; this.y = y;
+    }
+    /** Six decaying partials as damped resonators, y = 2k cos(w) y1 - k² y2, seeded from their exact phase every block. */
+    private void piano(int n, long start, double[] pitch) {
+        double[] out = this.out, seed = aux;
+        double hammer = sr * .006, decay = .55 + freq / 700, wow = 0;
+        for (int i = 0; i < n; i++) wow += pitch[i];
+        for (int p = 0; p < 6; p++) {
+            double w = inc[p] * wow / n, k = coef[p], g = amp[p] * fade(decay * (1 + .55 * p), start);
+            seed[p] = g * Math.sin(TAU * ph[p]); seed[p + 6] = g / k * Math.sin(TAU * (ph[p] - w)); seed[p + 12] = 2 * k * Math.cos(TAU * w); seed[p + 18] = -k * k;
+            ph[p] = wrap(ph[p] + w * n);
+        }
+        Arrays.fill(out, 0, n, 0);
+        for (int p = 0; p < 6; p += 3) {
+            double a = seed[p + 12], b = seed[p + 13], c = seed[p + 14], d = seed[p + 18], e = seed[p + 19], f = seed[p + 20];
+            double x1 = seed[p], y1 = seed[p + 1], z1 = seed[p + 2], x2 = seed[p + 6], y2 = seed[p + 7], z2 = seed[p + 8];
+            for (int i = 0; i < n; i++) {
+                double x = a * x1 + d * x2, y = b * y1 + e * y2, z = c * z1 + f * z2;
+                x2 = x1; x1 = x; y2 = y1; y1 = y; z2 = z1; z1 = z; out[i] += x + y + z;
+            }
+        }
+        for (int i = 0; i < n && start + i + 1 < hammer; i++) out[i] += noise() * .05 * bright * (1 - (start + i + 1) / hammer);
+    }
+    private void mallet(int n, long start, double[] pitch) {
+        double[] out = this.out;
+        double step = freq / sr, k = fade(14, 1), hammer = sr * .003, a = ph[0], b = ph[1], e = fade(14, start);
+        for (int i = 0; i < n; i++, e *= k) {
+            double dt = step * pitch[i];
+            a = wrap(a + dt); b = wrap(b + dt * 4.07);
+            out[i] = sine(a) + .35 * e * sine(b);
+        }
+        ph[0] = a; ph[1] = b;
+        for (int i = 0; i < n && start + i + 1 < hammer; i++) out[i] += f1.run(noise()) * .25;
+    }
+    private void choir(int n, long start, double[] pitch) {
+        double[] out = this.out, source = aux;
+        double step = freq / sr, a = ph[0], b = ph[1];
+        for (int i = 0; i < n; i++) {
+            double dt = step * pitch[i];
+            a = wrap(a + dt * 1.003); b = wrap(b + dt * .997);
+            source[i] = blep(a, dt) + blep(b, dt);
+        }
+        ph[0] = a; ph[1] = b;
+        Arrays.fill(out, 0, n, 0);
+        for (int from = 0, to; from < n; from = to) { // the vowel moves every 64 frames of the note
+            long at = start + from;
+            if (at % 64 == 0) { double m = .5 + .5 * sine(lfo + at / sr * .07); f1.set(sr, 800 - 350 * m, 6); f2.set(sr, 1150 - 350 * m, 7); f3.set(sr, 2900 - 120 * m, 9); }
+            to = Math.min(n, from + 64 - (int) (at % 64));
+            f1.formant(source, out, from, to, .9); f2.formant(source, out, from, to, .54); f3.formant(source, out, from, to, .225);
+        }
+    }
+    private void flute(int n, long start, double[] pitch) {
+        double[] out = this.out;
+        double step = freq / sr, a = ph[0];
+        for (int i = 0; i < n; i++) {
+            double time = (start + i) / sr;
+            a = wrap(a + step * pitch[i] * (1 + .0045 * sine(5.2 * time + lfo) * Math.min(1, time / .7)));
+            double s = sine(a);
+            out[i] = s * (1.18 + .36 * cosine(a) - .24 * s * s) + .1 * f1.run(noise());
+        }
+        ph[0] = a;
+    }
+    private void bass(int n, double[] pitch) {
+        double[] out = this.out;
+        double step = freq / sr, second = 2 * (.18 + .25 * bright), a = ph[0];
+        for (int i = 0; i < n; i++) { a = wrap(a + step * pitch[i]); double s = sine(a); out[i] = s * (1.18 + second * cosine(a) - .24 * s * s); }
+        ph[0] = a;
+    }
+    private void synth(int n, long start, double[] pitch) {
+        double[] out = this.out;
+        double step = freq / sr, a = ph[0], b = ph[1];
+        for (int i = 0; i < n; i++) {
+            double dt = step * pitch[i];
+            a = wrap(a + dt); b = wrap(b + dt * 1.006);
+            out[i] = .5 * (blep(a, dt) + blep(b, dt));
+        }
+        ph[0] = a; ph[1] = b;
+        for (int from = 0, to; from < n; from = to) { // the filter closes in steps of 16 frames
+            long at = start + from;
+            if (at % 16 == 0) f1.set(sr, freq * (1.2 + (3 + 9 * bright) * fade(9, at)), 1.4);
+            to = Math.min(n, from + 16 - (int) (at % 16));
+            f1.lowpass(out, from, to);
+        }
+    }
+    private void glass(int n, long start, double[] pitch) {
+        double[] out = this.out;
+        double step = freq / sr, k = fade(3, 1), upper = fade(6, 1), a = ph[0], b = ph[1], c = ph[2], e = fade(3, start), g = fade(6, start);
+        for (int i = 0; i < n; i++, e *= k, g *= upper) {
+            double dt = step * pitch[i];
+            a = wrap(a + dt); b = wrap(b + dt * 2.76); c = wrap(c + dt * 5.4);
+            out[i] = sine(a) + .3 * e * sine(b) + .12 * g * sine(c);
+        }
+        ph[0] = a; ph[1] = b; ph[2] = c;
+    }
+    private void kick(int n, long start) {
+        double[] out = this.out;
+        double k = fade(30, 1), click = sr * .002, a = ph[0], e = fade(30, start);
+        for (int i = 0; i < n; i++, e *= k) { a = wrap(a + (44 + 80 * e) / sr); out[i] = sine(a); }
+        ph[0] = a;
+        for (int i = 0; i < n && start + i + 1 < click; i++) out[i] += noise() * .2;
+    }
+    private void snare(int n, long start) {
+        double[] out = this.out;
+        double k = fade(4, 1), body = fade(35, 1), e = fade(4, start), g = fade(35, start);
+        for (int i = 0; i < n; i++, e *= k, g *= body) out[i] = f1.run(noise()) * 1.4 * e + .4 * g * sine(190 * (start + i) / sr);
+    }
+    private void rim(int n, long start) {
+        double[] out = this.out;
+        double k = fade(70, 1), e = fade(70, start);
+        for (int i = 0; i < n; i++, e *= k) { f1.run(noise()); out[i] = .6 * sine(820 * (start + i) / sr) * e + f1.band * .8; }
     }
 }

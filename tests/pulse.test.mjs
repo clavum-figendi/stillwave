@@ -5,14 +5,15 @@ import {PulseBand} from '../web/js/engine/synth.js';
 // Measure a single sideband relative to the dry carrier. Integer frequencies
 // and a one-second window avoid spectral leakage after the filter settles.
 function sideband(sr, carrier, rate) {
-  const band = new PulseBand(sr), step = 2 * Math.PI / sr;
+  const band = new PulseBand(sr), step = 2 * Math.PI / sr, x = new Float64Array(1), dip = new Float64Array(1);
   let re = 0, im = 0;
   for (let i = -sr / 10; i < sr; i++) {
-    const t = i * step, dry = Math.sin(carrier * t);
-    const wet = band.process(dry, .3 * (1 - Math.sin(rate * t)));
+    const t = i * step;
+    x[0] = Math.sin(carrier * t); dip[0] = .3 * (1 - Math.sin(rate * t));
+    band.process(x, dip, 1);
     if (i < 0) continue;
-    re += wet * Math.cos((carrier + rate) * t);
-    im += wet * Math.sin((carrier + rate) * t);
+    re += x[0] * Math.cos((carrier + rate) * t);
+    im += x[0] * Math.sin((carrier + rate) * t);
   }
   return 2 * Math.hypot(re, im) / sr;
 }
@@ -31,7 +32,8 @@ test('pulse targets low mids at every quick rate, with -3 dB edges at 200 and 10
 });
 
 test('turning pulse depth to zero leaves the dry samples intact even with filter history', () => {
-  const band = new PulseBand(48000);
-  band.process(.5, .4);
-  for (const sample of [.3, -.1, 0, 1]) assert.equal(band.process(sample, 0), sample);
+  const band = new PulseBand(48000), dry = [.3, -.1, 0, 1], x = Float64Array.from(dry);
+  band.process(Float64Array.of(.5), Float64Array.of(.4), 1);
+  band.process(x, new Float64Array(4), 4);
+  assert.deepEqual([...x], dry);
 });

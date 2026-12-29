@@ -32,7 +32,7 @@ test('Java and JavaScript engines render the same music', {skip: !javac && 'java
       let worst = 0, energy = 0;
       for (let i = 0; i < js.length; i++) { worst = Math.max(worst, Math.abs(js[i] - java[i])); energy += js[i] * js[i]; }
       assert.ok(energy > 1, `${JSON.stringify(extra)} is audible`);
-      assert.ok(worst < 1e-3, `${JSON.stringify(extra)} differs by ${worst}`);
+      assert.ok(worst < 1e-6, `${JSON.stringify(extra)} differs by ${worst}`);
     }
   } finally { rmSync(dir, {recursive: true, force: true}); }
 });

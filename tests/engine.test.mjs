@@ -126,3 +126,19 @@ test('a timed session fades to exact silence over its last played seconds; pause
   r.setSettings(normalizeSettings({seed: 42, ...sound, duration: 2, fadeOut: 15})); r.render(block, null, SR);
   assert.ok(block.some(x => x !== 0) && Math.abs(block[0]) < 1e-3, 'extending the timer ramps the sound back in');
 });
+
+test('muted music lets its filters and echoes rest instead of decaying into slow denormal numbers', () => {
+  const rain = {seed: 5, style: 'ambient', ambience: 'rain', duration: 0}, silent = {musicVolume: 0, bassVolume: 0, melodyVolume: 0, beatVolume: 0};
+  const r = new Renderer(SR, normalizeSettings(rain)), second = new Float32Array(SR * 2), denormal = x => x !== 0 && Math.abs(x) < 1.2e-38;
+  r.setPlaying(true); for (let i = 0; i < 5; i++) r.render(second, null, SR);
+  r.setSettings(normalizeSettings({...rain, ...silent})); for (let i = 0; i < 60; i++) r.render(second, null, SR);
+  assert.ok(second.some(x => x !== 0), 'the rain keeps playing');
+  for (const line of [r.dL, r.dR, r.pre, ...r.fdn, ...r.ap, [r.pulseL.ic1, r.pulseL.ic2, r.pulseEcho.ic1, r.lp1L, r.lp2R, ...r.fdnLp]]) assert.ok(!line.some(denormal));
+});
+
+test('the output does not depend on the host buffer size', () => {
+  const reference = render({style: 'tape', ambience: 'fire'}, 4), r = new Renderer(SR, normalizeSettings({seed: 42, volume: .7, intensity: 0, space: 0, style: 'tape', ambience: 'fire'})), out = new Float32Array(reference.length);
+  r.setPlaying(true);
+  for (let i = 0; i < out.length / 2; i += 441) r.render(out.subarray(i * 2), null, Math.min(441, out.length / 2 - i));
+  assert.deepEqual(out, reference);
+});
