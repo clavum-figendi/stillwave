@@ -48,11 +48,11 @@ h1, h2, h3, p { margin: 0; }
 #total { color: var(--muted); font-size: .95rem; }
 /* Breathing guide: a ring that fills and empties with the breath; app.js sets the scale. */
 .breath { position: absolute; left: 20px; top: 16px; width: 76px; height: 76px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--line); display: flex; align-items: center; justify-content: center; pointer-events: none; }
-.breath i { position: absolute; left: 0; top: 0; width: 100%; height: 100%; border-radius: 50%; background: var(--pad); opacity: .3; will-change: transform; }
+.breath i { position: absolute; left: 0; top: 0; width: 100%; height: 100%; border-radius: 50%; background: var(--pad); opacity: .3; will-change: transform; transition: transform .3s linear; }
 .breath > span { position: relative; display: flex; flex-direction: column; align-items: center; line-height: 1.15; font-size: .8rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .breath b { font-weight: 700; font-size: .85rem; color: var(--ink); }
 .stage-progress { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: var(--line); }
-.stage-progress i { display: block; height: 100%; width: 0; background: var(--mel); transition: width .4s linear; }
+.stage-progress i { display: block; height: 100%; background: var(--mel); transform: scaleX(0); transform-origin: 0 50%; transition: transform .4s linear; }
 
 /* Modes */
 .modes { display: grid; grid-template-columns: repeat(4, 1fr); grid-gap: 8px; margin: 16px 0 6px; }
@@ -187,7 +187,7 @@ kbd { display: inline-block; min-width: 1.7em; padding: 1px 6px; border-radius: 
 .copy-source svg { width: 18px; height: 18px; }
 
 @keyframes rise { from { opacity: 0; transform: translateY(16px); } to { opacity: 1; transform: none; } }
-@media (prefers-reduced-motion: reduce) { dialog.sheet[open] { animation: none; } .stage-progress i { transition: none; } }
+@media (prefers-reduced-motion: reduce) { dialog.sheet[open] { animation: none; } .stage-progress i, .breath i { transition: none; } }
 /* Give the thumb a full track on narrow phones, including at A++ text size. */
 @media (max-width: 375px) {
   #mixerSheet .slider { display: grid; grid-template-columns: auto 1fr auto; margin-top: 8px; }

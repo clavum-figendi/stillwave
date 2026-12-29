@@ -443,6 +443,20 @@ class BrowserTests(unittest.TestCase):
         self.assertFalse(self.page.locator('#breath').is_visible())
         self.assertEqual(self.errors, [])
 
+    def test_idle_page_stops_repainting_and_an_unfinished_slider_drag_survives_leaving(self):
+        self.open()
+        draws = self.page.evaluate('''async()=>{
+          await new Promise(r=>setTimeout(r,300));
+          const clear=CanvasRenderingContext2D.prototype.clearRect;let draws=0;
+          CanvasRenderingContext2D.prototype.clearRect=function(...box){draws++;return clear.apply(this,box);};
+          await new Promise(r=>setTimeout(r,1300));return draws;
+        }''')
+        self.assertEqual(draws, 0)
+        self.page.evaluate("()=>{const el=document.getElementById('space');el.value='0.9';el.dispatchEvent(new Event('input',{bubbles:true}));}")
+        self.page.reload(); self.page.wait_for_function('window.__stillwaveReady === true')
+        self.assertEqual(self.stored()['space'], .9)
+        self.assertEqual(self.errors, [])
+
     def test_keyboard_shortcuts_and_arrow_keys_in_radio_groups(self):
         self.open()
         volume = self.stored()['volume']

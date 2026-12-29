@@ -1494,29 +1494,75 @@
     }
   };
 
-  // web/js/worklet.js
-  var StillwaveProcessor = class extends AudioWorkletProcessor {
-    constructor(options) {
-      super();
-      this.renderer = new Renderer(sampleRate, options.processorOptions.settings);
-      this.since = 0;
-      this.blocks = 0;
-      this.port.onmessage = (event) => {
-        const data = event.data;
-        if (data.type === "settings") this.renderer.setSettings(data.settings);
-        else if (data.type === "playing") this.renderer.setPlaying(data.value);
-      };
-    }
-    process(inputs, outputs) {
-      const out = outputs[0];
-      this.renderer.render(out[0], out[1], out[0].length);
-      if (++this.blocks % 8 === 0 && this.renderer.logTotal > this.since) {
-        const notes = this.renderer.recentNotes(this.since);
-        this.since = this.renderer.logTotal;
-        this.port.postMessage({ type: "notes", notes, frames: this.renderer.frames, now: currentTime + out[0].length / sampleRate });
+  // web/js/wav.js
+  var RATE2 = 44100;
+  var BLOCK2 = 8192;
+  var STRETCH = BLOCK2 * 32;
+  function renderWav(settings, seconds, onProgress) {
+    const frames = Math.ceil(seconds * RATE2), fade = Math.min(frames, RATE2 * 2), header = new DataView(new ArrayBuffer(44)), parts = [header];
+    const text = (offset, value) => {
+      for (let i = 0; i < value.length; i++) header.setUint8(offset + i, value.charCodeAt(i));
+    };
+    text(0, "RIFF");
+    header.setUint32(4, 36 + frames * 4, true);
+    text(8, "WAVE");
+    text(12, "fmt ");
+    header.setUint32(16, 16, true);
+    header.setUint16(20, 1, true);
+    header.setUint16(22, 2, true);
+    header.setUint32(24, RATE2, true);
+    header.setUint32(28, RATE2 * 4, true);
+    header.setUint16(32, 4, true);
+    header.setUint16(34, 16, true);
+    text(36, "data");
+    header.setUint32(40, frames * 4, true);
+    const renderer = new Renderer(RATE2, settings), left = new Float32Array(BLOCK2), right = new Float32Array(BLOCK2);
+    const pcm = (value) => Math.max(-32768, Math.min(32767, Math.round(value * 32767)));
+    renderer.setPlaying(true);
+    for (let start = 0; start < frames; start += STRETCH) {
+      const length = Math.min(STRETCH, frames - start), samples = new Int16Array(length * 2);
+      for (let at = 0; at < length; at += BLOCK2) {
+        const count = Math.min(BLOCK2, length - at);
+        renderer.render(left, right, count);
+        for (let i = 0; i < count; i++) {
+          const gain = Math.min(1, (frames - start - at - i) / fade);
+          samples[(at + i) * 2] = pcm(left[i] * gain);
+          samples[(at + i) * 2 + 1] = pcm(right[i] * gain);
+        }
       }
-      return true;
+      parts.push(new Blob([samples]));
+      onProgress((start + length) / frames);
     }
-  };
-  registerProcessor("stillwave", StillwaveProcessor);
+    return new Blob(parts, { type: "audio/wav" });
+  }
+
+  // web/js/worklet.js
+  if (typeof AudioWorkletProcessor === "undefined") {
+    self.onmessage = ({ data }) => self.postMessage({ blob: renderWav(data.settings, data.seconds, (progress) => self.postMessage({ progress })) });
+  } else {
+    registerProcessor("stillwave", class extends AudioWorkletProcessor {
+      constructor(options) {
+        super();
+        this.renderer = new Renderer(sampleRate, options.processorOptions.settings);
+        this.since = 0;
+        this.blocks = 0;
+        this.watched = true;
+        this.port.onmessage = ({ data }) => {
+          if (data.type === "settings") this.renderer.setSettings(data.value);
+          else if (data.type === "playing") this.renderer.setPlaying(data.value);
+          else if (data.type === "watched") this.watched = data.value;
+        };
+      }
+      process(inputs, outputs) {
+        const out = outputs[0];
+        this.renderer.render(out[0], out[1], out[0].length);
+        if (++this.blocks % 8 === 0 && this.watched && this.renderer.logTotal > this.since) {
+          const notes = this.renderer.recentNotes(this.since);
+          this.since = this.renderer.logTotal;
+          this.port.postMessage({ notes, frames: this.renderer.frames, now: currentTime + out[0].length / sampleRate });
+        }
+        return true;
+      }
+    });
+  }
 })();

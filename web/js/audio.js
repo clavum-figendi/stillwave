@@ -6,13 +6,14 @@ import {Renderer} from './engine/synth.js';
 const FADE_MS = 230;
 const RESUME_MS = 3000;
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+const workletUrl = () => new URL('./worklet.bundle.js', document.baseURI).href;
 
 export class StillwaveEngine {
   constructor() {
     this.context = null; this.node = null; this.renderer = null; this.analyser = null;
     this.playing = false; this.elapsed = 0; this.startedAt = 0; this.timer = null; this.generation = 0;
-    this.settings = normalizeSettings(); this.error = null; this.notes = []; this.offset = 0; this.since = 0;
-    this.workletUrl = new URL('./worklet.bundle.js', document.baseURI).href;
+    this.settings = normalizeSettings(); this.error = null; this.notes = []; this.offset = 0; this.since = 0; this.watched = true;
+    this.workletUrl = workletUrl();
   }
   async build(context) {
     this.analyser = context.createAnalyser(); this.analyser.fftSize = 512;
@@ -24,10 +25,8 @@ export class StillwaveEngine {
     const settings = this.settings;
     if (worklet) {
       this.node = new AudioWorkletNode(context, 'stillwave', {numberOfInputs: 0, outputChannelCount: [2], processorOptions: {settings}});
-      this.node.port.onmessage = event => {
-        const data = event.data;
-        if (data.type === 'notes') { this.offset = data.now - data.frames / context.sampleRate; this.collect(data.notes); }
-      };
+      this.node.port.onmessage = ({data}) => { this.offset = data.now - data.frames / context.sampleRate; this.collect(data.notes); };
+      this.watch(this.watched);
     } else {
       const renderer = this.renderer = new Renderer(context.sampleRate, settings);
       this.node = context.createScriptProcessor(2048, 0, 2);
@@ -45,10 +44,13 @@ export class StillwaveEngine {
     for (let i = 0; i < flat.length; i += 5) this.notes.push({time: flat[i] + this.offset, midi: flat[i + 1], layer: flat[i + 2], velocity: flat[i + 3], length: flat[i + 4]});
     if (this.notes.length > 400) this.notes.splice(0, this.notes.length - 400);
   }
-  send(message) {
-    if (this.renderer) { if (message.type === 'settings') this.renderer.setSettings(message.settings); else this.renderer.setPlaying(message.value); }
-    else if (this.node) this.node.port.postMessage(message);
+  send(type, value) {
+    if (this.node && !this.renderer) this.node.port.postMessage({type, value});
+    else if (this.renderer && type === 'settings') this.renderer.setSettings(value);
+    else if (this.renderer && type === 'playing') this.renderer.setPlaying(value);
   }
+  /** A hidden page needs no note messages; the audio thread sends the recent ones once it is watched again. */
+  watch(watched) { this.watched = watched; this.send('watched', watched); }
   async start(settings) {
     this.settings = normalizeSettings(settings); this.error = null;
     if (this.playing && this.context && this.context.state === 'running') { this.update(this.settings); return; }
@@ -62,12 +64,12 @@ export class StillwaveEngine {
         this.notes = []; this.since = 0;
         await this.build(this.context);
         if (token !== this.generation) return;
-      } else this.send({type: 'settings', settings: this.settings});
+      } else this.send('settings', this.settings);
       // resume() can stay pending forever when autoplay is blocked; never leave the transport waiting on it.
       await Promise.race([this.context.resume(), wait(RESUME_MS)]);
       if (token !== this.generation) return;
       if (this.context.state !== 'running') throw Error('Audio is blocked. Tap play again to allow sound.');
-      this.send({type: 'playing', value: true});
+      this.send('playing', true);
       this.startedAt = this.context.currentTime; this.playing = true;
       this.timer = setInterval(() => this.tick(), 250); this.tick();
     } catch (error) {
@@ -85,19 +87,19 @@ export class StillwaveEngine {
     const token = ++this.generation, context = this.context;
     this.elapsed = this.getState().elapsed; this.playing = false;
     clearInterval(this.timer); this.timer = null;
-    this.send({type: 'playing', value: false});
+    this.send('playing', false);
     await wait(FADE_MS);
     if (token === this.generation && context && context.state === 'running') await context.suspend();
   }
   stop() {
     ++this.generation; clearInterval(this.timer); this.timer = null; this.playing = false; this.elapsed = 0;
     const context = this.context, node = this.node;
-    this.send({type: 'playing', value: false});
+    this.send('playing', false);
     this.context = null; this.node = null; this.renderer = null;
     const close = () => { try { node && node.disconnect(); } catch (error) { /* already disconnected */ } if (context) context.close().catch(() => {}); };
     if (context && context.state === 'running') setTimeout(close, FADE_MS); else close();
   }
-  update(settings) { this.settings = normalizeSettings(Object.assign({}, this.settings, settings)); this.send({type: 'settings', settings: this.settings}); this.tick(); }
+  update(settings) { this.settings = normalizeSettings(Object.assign({}, this.settings, settings)); this.send('settings', this.settings); this.tick(); }
   now() { return this.context ? this.context.currentTime : 0; }
   getNotes() { return this.notes; }
   getLevel() {
@@ -113,26 +115,15 @@ export class StillwaveEngine {
   }
 }
 
-/** Renders a WAV file off the audio thread's clock, yielding to keep the page responsive. */
-export async function renderWav(settings, seconds, {sampleRate = 44100, onProgress} = {}) {
+/** Renders a WAV file in a worker, so that the page stays responsive. The worklet script doubles as the worker's. */
+export async function renderWav(settings, seconds, onProgress) {
   if (!Number.isFinite(seconds) || seconds < 1 || seconds > 600) throw new RangeError('Export length must be 1 second to 10 minutes.');
-  const frames = Math.ceil(seconds * sampleRate), bytes = new ArrayBuffer(44 + frames * 4), view = new DataView(bytes);
-  const text = (offset, value) => { for (let i = 0; i < value.length; i++) view.setUint8(offset + i, value.charCodeAt(i)); };
-  text(0, 'RIFF'); view.setUint32(4, bytes.byteLength - 8, true); text(8, 'WAVE'); text(12, 'fmt '); view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true); view.setUint16(22, 2, true); view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * 4, true);
-  view.setUint16(32, 4, true); view.setUint16(34, 16, true); text(36, 'data'); view.setUint32(40, frames * 4, true);
-  const renderer = new Renderer(sampleRate, normalizeSettings(Object.assign({}, settings, {duration: 0})));
-  renderer.setPlaying(true);
-  const block = 8192, left = new Float32Array(block), right = new Float32Array(block), fade = Math.min(frames, sampleRate * 2);
-  for (let at = 0; at < frames; at += block) {
-    const count = Math.min(block, frames - at);
-    renderer.render(left, right, count);
-    for (let i = 0; i < count; i++) {
-      const frame = at + i, gain = frame > frames - fade ? (frames - frame) / fade : 1;
-      view.setInt16(44 + frame * 4, Math.max(-32768, Math.min(32767, Math.round(left[i] * gain * 32767))), true);
-      view.setInt16(46 + frame * 4, Math.max(-32768, Math.min(32767, Math.round(right[i] * gain * 32767))), true);
-    }
-    if ((at / block) % 16 === 15) { if (onProgress) onProgress(at / frames); await wait(0); }
-  }
-  return new Blob([bytes], {type: 'audio/wav'});
+  const worker = new Worker(workletUrl());
+  try {
+    return await new Promise((resolve, reject) => {
+      worker.onmessage = ({data}) => { if (data.blob) resolve(data.blob); else onProgress(data.progress); };
+      worker.onerror = event => reject(Error(event.message || 'the recording could not be rendered.'));
+      worker.postMessage({settings: normalizeSettings(Object.assign({}, settings, {duration: 0})), seconds});
+    });
+  } finally { worker.terminate(); }
 }

@@ -29,21 +29,27 @@ export class ComposerClock {
 
 /** A drifting graphic score: every note the composer plays, coloured by layer. */
 export class Score {
-  constructor(canvas) { this.canvas = canvas; this.paint = canvas.getContext('2d'); this.colors = null; }
+  constructor(canvas) { this.canvas = canvas; this.paint = canvas.getContext('2d'); this.colors = null; this.width = 0; this.height = 0; this.ratio = 1; }
   /** Call after the theme changes; layer colours are otherwise read from CSS once, not on every frame. */
   invalidateColors() { this.colors = null; }
+  /** Call after the page changes size. Reading the size forces a layout, so it must not happen on every frame. */
+  invalidateSize() { this.width = 0; }
+  measure() {
+    const canvas = this.canvas, box = canvas.getBoundingClientRect(), ratio = Math.min(window.devicePixelRatio || 1, 2);
+    this.width = box.width; this.height = box.height; this.ratio = ratio;
+    if (canvas.width !== Math.round(box.width * ratio) || canvas.height !== Math.round(box.height * ratio)) { canvas.width = Math.round(box.width * ratio); canvas.height = Math.round(box.height * ratio); }
+  }
   layerColors() {
     const css = getComputedStyle(document.documentElement), color = name => css.getPropertyValue(name).trim(), pad = color('--pad');
     return [pad, pad, color('--mel'), color('--bass'), color('--beat')];
   }
   draw(notes, now, {level = 0, idle = false} = {}) {
-    const paint = this.paint, canvas = this.canvas;
+    const paint = this.paint;
     if (!paint) return;
-    const box = canvas.getBoundingClientRect();
-    if (!box.width || !box.height) return;
-    const ratio = Math.min(window.devicePixelRatio || 1, 2), w = box.width, h = box.height;
-    if (canvas.width !== Math.round(w * ratio) || canvas.height !== Math.round(h * ratio)) { canvas.width = Math.round(w * ratio); canvas.height = Math.round(h * ratio); }
-    paint.setTransform(ratio, 0, 0, ratio, 0, 0);
+    if (!this.width) this.measure();
+    const w = this.width, h = this.height;
+    if (!w || !h) return;
+    paint.setTransform(this.ratio, 0, 0, this.ratio, 0, 0);
     paint.clearRect(0, 0, w, h);
     const colors = this.colors || (this.colors = this.layerColors());
     const head = w * (idle ? 1 : .78), pxs = head / WINDOW, top = 56, bottom = h > 330 ? h - 168 : h * .52; // keep clear of the title

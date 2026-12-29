@@ -1675,6 +1675,7 @@
   var FADE_MS = 230;
   var RESUME_MS = 3e3;
   var wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  var workletUrl = () => new URL("./worklet.bundle.js", document.baseURI).href;
   var StillwaveEngine = class {
     constructor() {
       this.context = null;
@@ -1691,7 +1692,8 @@
       this.notes = [];
       this.offset = 0;
       this.since = 0;
-      this.workletUrl = new URL("./worklet.bundle.js", document.baseURI).href;
+      this.watched = true;
+      this.workletUrl = workletUrl();
     }
     async build(context) {
       this.analyser = context.createAnalyser();
@@ -1702,13 +1704,11 @@
       const settings = this.settings;
       if (worklet) {
         this.node = new AudioWorkletNode(context, "stillwave", { numberOfInputs: 0, outputChannelCount: [2], processorOptions: { settings } });
-        this.node.port.onmessage = (event) => {
-          const data = event.data;
-          if (data.type === "notes") {
-            this.offset = data.now - data.frames / context.sampleRate;
-            this.collect(data.notes);
-          }
+        this.node.port.onmessage = ({ data }) => {
+          this.offset = data.now - data.frames / context.sampleRate;
+          this.collect(data.notes);
         };
+        this.watch(this.watched);
       } else {
         const renderer = this.renderer = new Renderer(context.sampleRate, settings);
         this.node = context.createScriptProcessor(2048, 0, 2);
@@ -1730,11 +1730,15 @@
       for (let i = 0; i < flat.length; i += 5) this.notes.push({ time: flat[i] + this.offset, midi: flat[i + 1], layer: flat[i + 2], velocity: flat[i + 3], length: flat[i + 4] });
       if (this.notes.length > 400) this.notes.splice(0, this.notes.length - 400);
     }
-    send(message) {
-      if (this.renderer) {
-        if (message.type === "settings") this.renderer.setSettings(message.settings);
-        else this.renderer.setPlaying(message.value);
-      } else if (this.node) this.node.port.postMessage(message);
+    send(type, value) {
+      if (this.node && !this.renderer) this.node.port.postMessage({ type, value });
+      else if (this.renderer && type === "settings") this.renderer.setSettings(value);
+      else if (this.renderer && type === "playing") this.renderer.setPlaying(value);
+    }
+    /** A hidden page needs no note messages; the audio thread sends the recent ones once it is watched again. */
+    watch(watched) {
+      this.watched = watched;
+      this.send("watched", watched);
     }
     async start(settings) {
       this.settings = normalizeSettings(settings);
@@ -1759,11 +1763,11 @@
           this.since = 0;
           await this.build(this.context);
           if (token !== this.generation) return;
-        } else this.send({ type: "settings", settings: this.settings });
+        } else this.send("settings", this.settings);
         await Promise.race([this.context.resume(), wait(RESUME_MS)]);
         if (token !== this.generation) return;
         if (this.context.state !== "running") throw Error("Audio is blocked. Tap play again to allow sound.");
-        this.send({ type: "playing", value: true });
+        this.send("playing", true);
         this.startedAt = this.context.currentTime;
         this.playing = true;
         this.timer = setInterval(() => this.tick(), 250);
@@ -1788,7 +1792,7 @@
       this.playing = false;
       clearInterval(this.timer);
       this.timer = null;
-      this.send({ type: "playing", value: false });
+      this.send("playing", false);
       await wait(FADE_MS);
       if (token === this.generation && context && context.state === "running") await context.suspend();
     }
@@ -1799,7 +1803,7 @@
       this.playing = false;
       this.elapsed = 0;
       const context = this.context, node = this.node;
-      this.send({ type: "playing", value: false });
+      this.send("playing", false);
       this.context = null;
       this.node = null;
       this.renderer = null;
@@ -1816,7 +1820,7 @@
     }
     update(settings) {
       this.settings = normalizeSettings(Object.assign({}, this.settings, settings));
-      this.send({ type: "settings", settings: this.settings });
+      this.send("settings", this.settings);
       this.tick();
     }
     now() {
@@ -1840,42 +1844,21 @@
       return { playing: this.playing && !!this.context && this.context.state === "running", elapsed, error: this.error };
     }
   };
-  async function renderWav(settings, seconds, { sampleRate = 44100, onProgress } = {}) {
+  async function renderWav(settings, seconds, onProgress) {
     if (!Number.isFinite(seconds) || seconds < 1 || seconds > 600) throw new RangeError("Export length must be 1 second to 10 minutes.");
-    const frames = Math.ceil(seconds * sampleRate), bytes = new ArrayBuffer(44 + frames * 4), view = new DataView(bytes);
-    const text = (offset, value) => {
-      for (let i = 0; i < value.length; i++) view.setUint8(offset + i, value.charCodeAt(i));
-    };
-    text(0, "RIFF");
-    view.setUint32(4, bytes.byteLength - 8, true);
-    text(8, "WAVE");
-    text(12, "fmt ");
-    view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true);
-    view.setUint16(22, 2, true);
-    view.setUint32(24, sampleRate, true);
-    view.setUint32(28, sampleRate * 4, true);
-    view.setUint16(32, 4, true);
-    view.setUint16(34, 16, true);
-    text(36, "data");
-    view.setUint32(40, frames * 4, true);
-    const renderer = new Renderer(sampleRate, normalizeSettings(Object.assign({}, settings, { duration: 0 })));
-    renderer.setPlaying(true);
-    const block = 8192, left = new Float32Array(block), right = new Float32Array(block), fade = Math.min(frames, sampleRate * 2);
-    for (let at = 0; at < frames; at += block) {
-      const count = Math.min(block, frames - at);
-      renderer.render(left, right, count);
-      for (let i = 0; i < count; i++) {
-        const frame = at + i, gain = frame > frames - fade ? (frames - frame) / fade : 1;
-        view.setInt16(44 + frame * 4, Math.max(-32768, Math.min(32767, Math.round(left[i] * gain * 32767))), true);
-        view.setInt16(46 + frame * 4, Math.max(-32768, Math.min(32767, Math.round(right[i] * gain * 32767))), true);
-      }
-      if (at / block % 16 === 15) {
-        if (onProgress) onProgress(at / frames);
-        await wait(0);
-      }
+    const worker = new Worker(workletUrl());
+    try {
+      return await new Promise((resolve, reject) => {
+        worker.onmessage = ({ data }) => {
+          if (data.blob) resolve(data.blob);
+          else onProgress(data.progress);
+        };
+        worker.onerror = (event) => reject(Error(event.message || "the recording could not be rendered."));
+        worker.postMessage({ settings: normalizeSettings(Object.assign({}, settings, { duration: 0 })), seconds });
+      });
+    } finally {
+      worker.terminate();
     }
-    return new Blob([bytes], { type: "audio/wav" });
   }
 
   // web/js/offline.js
@@ -1992,26 +1975,39 @@
       this.canvas = canvas;
       this.paint = canvas.getContext("2d");
       this.colors = null;
+      this.width = 0;
+      this.height = 0;
+      this.ratio = 1;
     }
     /** Call after the theme changes; layer colours are otherwise read from CSS once, not on every frame. */
     invalidateColors() {
       this.colors = null;
+    }
+    /** Call after the page changes size. Reading the size forces a layout, so it must not happen on every frame. */
+    invalidateSize() {
+      this.width = 0;
+    }
+    measure() {
+      const canvas = this.canvas, box = canvas.getBoundingClientRect(), ratio = Math.min(window.devicePixelRatio || 1, 2);
+      this.width = box.width;
+      this.height = box.height;
+      this.ratio = ratio;
+      if (canvas.width !== Math.round(box.width * ratio) || canvas.height !== Math.round(box.height * ratio)) {
+        canvas.width = Math.round(box.width * ratio);
+        canvas.height = Math.round(box.height * ratio);
+      }
     }
     layerColors() {
       const css = getComputedStyle(document.documentElement), color = (name) => css.getPropertyValue(name).trim(), pad = color("--pad");
       return [pad, pad, color("--mel"), color("--bass"), color("--beat")];
     }
     draw(notes, now, { level = 0, idle = false } = {}) {
-      const paint = this.paint, canvas = this.canvas;
+      const paint = this.paint;
       if (!paint) return;
-      const box = canvas.getBoundingClientRect();
-      if (!box.width || !box.height) return;
-      const ratio = Math.min(window.devicePixelRatio || 1, 2), w = box.width, h = box.height;
-      if (canvas.width !== Math.round(w * ratio) || canvas.height !== Math.round(h * ratio)) {
-        canvas.width = Math.round(w * ratio);
-        canvas.height = Math.round(h * ratio);
-      }
-      paint.setTransform(ratio, 0, 0, ratio, 0, 0);
+      if (!this.width) this.measure();
+      const w = this.width, h = this.height;
+      if (!w || !h) return;
+      paint.setTransform(this.ratio, 0, 0, this.ratio, 0, 0);
       paint.clearRect(0, 0, w, h);
       const colors = this.colors || (this.colors = this.layerColors());
       const head = w * (idle ? 1 : 0.78), pxs = head / WINDOW, top = 56, bottom = h > 330 ? h - 168 : h * 0.52;
@@ -2106,6 +2102,14 @@
     const setText = (el, text) => {
       if (el.textContent !== text) el.textContent = text;
     };
+    const setAttribute = (el, name, value) => {
+      if (el.getAttribute(name) !== value) el.setAttribute(name, value);
+    };
+    const setFlag = (el, name, on) => {
+      if (el[name] !== on) el[name] = on;
+    };
+    const shown = /* @__PURE__ */ Object.create(null);
+    const changed = (slot, value) => shown[slot] !== value && (shown[slot] = value, true);
     const describeSound = (sound) => "".concat(MODE_NAMES[sound.mode], " · ").concat(STYLE_INFO[sound.style][0]).concat(sound.ambience === "none" ? "" : " · ".concat(AIR_NAMES[sound.ambience]));
     $("styles").innerHTML = STYLES.map((style) => '<button type="button" role="radio" class="style" data-style="'.concat(style, '" title="').concat(STYLE_INFO[style][1], '">').concat(icon("s-" + style), "<span>").concat(STYLE_INFO[style][0], "</span></button>")).join("");
     $("airs").innerHTML = AMBIENCES.map((air) => '<button type="button" role="radio" class="air" data-air="'.concat(air, '">').concat(icon("a-" + air), "<span>").concat(AIR_NAMES[air], "</span></button>")).join("");
@@ -2126,13 +2130,14 @@
     $("scale").innerHTML = SCALES.map((s) => option(s, s === "auto" ? "Automatic" : s[0].toUpperCase() + s.slice(1))).join("");
     const canvas = $("score"), score = new Score(canvas);
     const reducedMotion = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
-    let preview = new ComposerClock(settings), shadow = native ? new ComposerClock(settings) : null, shadowBase = 0, shadowAt = 0, frame = 0, lastDraw = 0, breathAt = 0, breathTimer = 0;
+    let preview = new ComposerClock(settings), shadow = native ? new ComposerClock(settings) : null, shadowBase = 0, shadowAt = 0, frame = 0, rest = 0, stale = true, breathAt = 0, breathTimer = 0;
+    const COMPOSED = ["mode", "style", "synth", "key", "scale", "density", "melodyVolume", "beatVolume", "seed"];
     canvas.setAttribute("data-source", native ? "composer" : "engine");
     function motionAllowed() {
       return settings.motionEnabled && state.playing && !document.hidden && !(reducedMotion && reducedMotion.matches);
     }
     function drawScore() {
-      canvas.hidden = !settings.visualizer;
+      stale = false;
       if (!settings.visualizer) return;
       if (!hasSession && !state.playing) {
         score.draw(preview.advance(WINDOW + 1), WINDOW, { idle: true });
@@ -2142,11 +2147,11 @@
         const now = shadowBase + (state.playing ? (performance.now() - shadowAt) / 1e3 : 0);
         score.draw(shadow.advance(now + 1), now);
       } else score.draw(engine.getNotes(), engine.now(), { level: engine.getLevel() });
-      canvas.setAttribute("data-drawn", String(Date.now()));
+      setAttribute(canvas, "data-drawn", "live");
     }
     function drawBreath() {
       const steps = BREATH_STEPS[settings.breath], on = Boolean(steps) && state.playing;
-      $("breath").hidden = !on;
+      setFlag($("breath"), "hidden", !on);
       if (!on) {
         breathAt = 0;
         return;
@@ -2155,49 +2160,52 @@
       if (!breathAt) breathAt = now;
       let at = (now - breathAt) / 1e3 % steps.total, i = 0;
       while (i < steps.length - 1 && at >= steps[i][1]) at -= steps[i++][1];
-      const step = steps[i], lungs = step[2] + (step[3] - step[2]) * (1 - Math.cos(Math.PI * at / step[1])) / 2;
+      const step = steps[i], lungs = step[2] + (step[3] - step[2]) * (1 - Math.cos(Math.PI * Math.min(1, (at + 0.25) / step[1]))) / 2;
       setText($("breathWord"), step[0]);
       setText($("breathCount"), String(Math.max(1, Math.ceil(step[1] - at))));
       $("breathRing").style.transform = "scale(".concat(motionAllowed() ? (0.5 + 0.5 * lungs).toFixed(3) : 1, ")");
     }
-    function animate(time) {
+    function animate() {
       frame = 0;
-      const moving = motionAllowed(), scoring = moving && settings.visualizer, breathing = moving && settings.breath !== "off";
-      if (!scoring && !breathing) return;
-      if (time - lastDraw > 33) {
-        if (scoring) drawScore();
-        if (breathing) drawBreath();
-        lastDraw = time;
-      }
-      frame = requestAnimationFrame(animate);
+      if (!motionAllowed() || !settings.visualizer) return;
+      drawScore();
+      rest = setTimeout(() => {
+        rest = 0;
+        frame = requestAnimationFrame(animate);
+      }, 25);
     }
     function syncMotion() {
-      const moving = motionAllowed(), scoring = moving && settings.visualizer, animated = scoring || moving && settings.breath !== "off";
-      const counting = !animated && settings.breath !== "off" && state.playing && !document.hidden;
-      canvas.setAttribute("data-running", String(scoring));
-      if (animated && !frame) frame = requestAnimationFrame(animate);
-      if (!animated && frame) {
+      const scoring = motionAllowed() && settings.visualizer, breathing = settings.breath !== "off" && state.playing && !document.hidden;
+      setAttribute(canvas, "data-running", String(scoring));
+      if (scoring && !frame && !rest) frame = requestAnimationFrame(animate);
+      if (!scoring) {
         cancelAnimationFrame(frame);
-        frame = 0;
+        clearTimeout(rest);
+        frame = rest = 0;
+        if (stale || state.playing) drawScore();
       }
-      if (counting && !breathTimer) breathTimer = setInterval(drawBreath, 250);
-      if (!counting && breathTimer) {
+      if (breathing && !breathTimer) breathTimer = setInterval(drawBreath, 250);
+      if (!breathing && breathTimer) {
         clearInterval(breathTimer);
         breathTimer = 0;
       }
-      if (!scoring) drawScore();
       drawBreath();
     }
     function announce(message, error) {
       $("status").textContent = message || "";
       $("status").classList.toggle("error", Boolean(error));
     }
+    let unsaved = 0;
     function persist() {
-      const saved = saveSettings(settings);
-      $("storageStatus").textContent = saved ? "" : "Settings can’t be saved in this browser. Sound still works.";
-      return saved;
+      clearTimeout(unsaved);
+      unsaved = 0;
+      setText($("storageStatus"), saveSettings(settings) ? "" : "Settings can’t be saved in this browser. Sound still works.");
+    }
+    function flush() {
+      if (unsaved) persist();
     }
     function pressed(selector, attribute, value) {
+      if (!changed(selector, value)) return;
       const items = document.querySelectorAll(selector);
       let chosen = false;
       for (let i = 0; i < items.length; i++) {
@@ -2229,20 +2237,22 @@
     }
     function applyTheme() {
       const root = document.documentElement;
-      const dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-      root.setAttribute("data-theme", settings.theme === "auto" ? dark ? "night" : "paper" : settings.theme);
-      root.style.setProperty("--text-scale", settings.textScale);
+      const dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches, theme = settings.theme === "auto" ? dark ? "night" : "paper" : settings.theme;
+      if (changed("textScale", settings.textScale)) root.style.setProperty("--text-scale", settings.textScale);
+      if (!changed("theme", theme)) return;
+      root.setAttribute("data-theme", theme);
+      score.invalidateColors();
+      stale = true;
       const meta = document.querySelector('meta[name="theme-color"]');
       if (meta) meta.content = getComputedStyle(root).getPropertyValue("--bg").trim();
-      score.invalidateColors();
     }
     function render() {
       applyTheme();
       const [name, tagline] = STYLE_INFO[settings.style];
-      $("kicker").textContent = MODE_NAMES[settings.mode];
-      $("title").textContent = name;
-      $("tagline").textContent = tagline;
-      $("meta").textContent = (native ? shadow : preview).describe();
+      setText($("kicker"), MODE_NAMES[settings.mode]);
+      setText($("title"), name);
+      setText($("tagline"), tagline);
+      setText($("meta"), (native ? shadow : preview).describe());
       pressed("[data-mode]", "data-mode", settings.mode);
       pressed("[data-style]", "data-style", settings.style);
       pressed("[data-air]", "data-air", settings.ambience);
@@ -2251,27 +2261,31 @@
       pressed("[data-breath]", "data-breath", settings.breath);
       pressed("[data-theme-choice]", "data-theme-choice", settings.theme);
       pressed("[data-text-scale]", "data-text-scale", settings.textScale);
-      $("timerLabel").textContent = settings.duration ? "".concat(settings.duration, " min") : "∞";
-      $("total").textContent = settings.duration ? " / ".concat(formatTime(settings.duration * 60)) : "";
-      $("breathNote").textContent = BREATH_INFO[settings.breath][1];
+      setText($("timerLabel"), settings.duration ? "".concat(settings.duration, " min") : "∞");
+      setText($("total"), settings.duration ? " / ".concat(formatTime(settings.duration * 60)) : "");
+      setText($("breathNote"), BREATH_INFO[settings.breath][1]);
       for (const [key] of MIX.concat(PULSE)) {
-        const input = $(key);
+        if (!changed(key, settings[key])) continue;
+        const input = $(key), displayed = key === "rateHz" ? "".concat(settings.rateHz, " Hz") : "".concat(Math.round(settings[key] * 100), "%");
         input.value = settings[key];
         input.style.setProperty("--fill", "".concat((settings[key] - Number(input.min)) / (Number(input.max) - Number(input.min)) * 100, "%"));
-        const displayed = key === "rateHz" ? "".concat(settings.rateHz, " Hz") : "".concat(Math.round(settings[key] * 100), "%");
         $(key + "Value").textContent = displayed;
         input.setAttribute("aria-valuetext", displayed);
       }
-      for (const key of ["synth", "key", "scale"]) $(key).value = String(settings[key]);
+      for (const key of ["synth", "key", "scale"]) if (changed(key, settings[key])) $(key).value = String(settings[key]);
       if (document.activeElement !== $("seed")) $("seed").value = settings.seed;
       if (document.activeElement !== $("customDuration")) $("customDuration").value = settings.duration || "";
       $("motionEnabled").checked = settings.motionEnabled;
       $("visualizer").checked = settings.visualizer;
+      if (changed("visualizer", settings.visualizer)) {
+        canvas.hidden = !settings.visualizer;
+        stale = true;
+      }
       if (settings.intensity) lastDepth = settings.intensity;
       $("pulseEnabled").checked = settings.intensity > 0;
       pressed("[data-hz]", "data-hz", settings.rateHz);
-      $("pulseSummary").textContent = settings.intensity ? "".concat(settings.rateHz, " Hz · ").concat(Math.round(settings.intensity * 100), "% depth. Fine-tune in Settings › Advanced.") : "Off. Switch on to resume at ".concat(settings.rateHz, " Hz or pick a rate.");
-      $("pulseNote").textContent = settings.intensity === 0 ? "Pulse is off." : "The pulse targets 200–1,000 Hz in the chords and melody. Set depth to 0% to switch it off.";
+      setText($("pulseSummary"), settings.intensity ? "".concat(settings.rateHz, " Hz · ").concat(Math.round(settings.intensity * 100), "% depth. Fine-tune in Settings › Advanced.") : "Off. Switch on to resume at ".concat(settings.rateHz, " Hz or pick a rate."));
+      setText($("pulseNote"), settings.intensity === 0 ? "Pulse is off." : "The pulse targets 200–1,000 Hz in the chords and melody. Set depth to 0% to switch it off.");
       renderState();
       syncMotion();
     }
@@ -2279,17 +2293,17 @@
       const playing = Boolean(state.playing), elapsed = Number(state.elapsed) || 0;
       document.body.classList.toggle("is-playing", playing);
       setText($("elapsed"), formatTime(elapsed));
-      $("extensions").hidden = !settings.duration || !hasSession;
+      setFlag($("extensions"), "hidden", !settings.duration || !hasSession);
       setText($("remaining"), formatTime(Math.ceil(settings.duration * 60 - elapsed)) + " left");
-      $("addFive").disabled = settings.duration + 5 > MAX_DURATION;
-      $("addFifteen").disabled = settings.duration + 15 > MAX_DURATION;
-      $("progress").style.width = settings.duration ? "".concat(Math.min(100, elapsed / (settings.duration * 60) * 100), "%") : "0%";
+      setFlag($("addFive"), "disabled", settings.duration + 5 > MAX_DURATION);
+      setFlag($("addFifteen"), "disabled", settings.duration + 15 > MAX_DURATION);
+      $("progress").style.transform = "scaleX(".concat(settings.duration ? Math.min(1, Math.round(elapsed / (settings.duration * 60) * 500) / 500) : 0, ")");
       const label = busy ? "One moment" : playing ? "Pause" : hasSession || elapsed > 0 ? "Resume" : "Play";
-      $("playButton").setAttribute("aria-label", label);
-      $("playButton").disabled = busy;
-      $("playIcon").innerHTML = '<use href="#i-'.concat(playing ? "pause" : "play", '"/>');
-      $("stopButton").disabled = busy || !playing && !hasSession && elapsed === 0;
-      $("newSound").disabled = busy;
+      setAttribute($("playButton"), "aria-label", label);
+      setFlag($("playButton"), "disabled", busy);
+      setAttribute($("playIcon").firstElementChild, "href", playing ? "#i-pause" : "#i-play");
+      setFlag($("stopButton"), "disabled", busy || !playing && !hasSession && elapsed === 0);
+      setFlag($("newSound"), "disabled", busy);
     }
     function readState() {
       try {
@@ -2298,6 +2312,7 @@
           shadowBase = next.elapsed;
           shadowAt = performance.now();
         }
+        if (next.playing !== state.playing) stale = true;
         state = next;
         if (next.playing) hasSession = true;
         else if (ended) {
@@ -2314,27 +2329,33 @@
     }
     function resetScore() {
       preview = new ComposerClock(settings);
+      stale = true;
       if (shadow) {
         shadow.reset(settings);
         shadowBase = 0;
         shadowAt = performance.now();
       }
     }
-    function update(patch, soundChange = true) {
+    function update(patch, soundChange = true, dragging = false) {
+      const before = settings;
       if (patch.breath && patch.breath !== settings.breath) breathAt = 0;
       settings = normalizeSettings(Object.assign({}, settings, patch));
       if (patch.duration && !state.playing && state.elapsed >= patch.duration * 60) {
         stop();
         announce("Session complete.");
       }
-      persist();
+      if (!dragging) persist();
+      else if (!unsaved) unsaved = setTimeout(persist, 500);
       if (soundChange) {
         try {
           engine.update(settings);
         } catch (error) {
           announce(error.message, true);
         }
-        preview = new ComposerClock(settings);
+        if (COMPOSED.some((key) => before[key] !== settings[key])) {
+          preview = new ComposerClock(settings);
+          stale = true;
+        }
         if (shadow) shadow.update(settings);
       }
       render();
@@ -2531,7 +2552,10 @@
       else if (el.dataset.themeChoice) update({ theme: el.dataset.themeChoice }, false);
       else if (el.dataset.textScale) update({ textScale: Number(el.dataset.textScale) }, false);
     });
-    for (const [key] of MIX.concat(PULSE)) $(key).addEventListener("input", (event) => update({ [key]: Number(event.target.value) }));
+    for (const [key] of MIX.concat(PULSE)) {
+      $(key).addEventListener("input", (event) => update({ [key]: Number(event.target.value) }, true, true));
+      $(key).addEventListener("change", flush);
+    }
     for (const key of ["synth", "key", "scale"]) $(key).addEventListener("change", (event) => update({ [key]: key === "key" ? Number(event.target.value) : event.target.value }));
     $("motionEnabled").addEventListener("change", (event) => update({ motionEnabled: event.target.checked }, false));
     $("visualizer").addEventListener("change", (event) => update({ visualizer: event.target.checked }, false));
@@ -2579,9 +2603,9 @@
       $("exportButton").disabled = true;
       $("exportStatus").textContent = "Composing your recording…";
       try {
-        const blob = await renderWav(settings, seconds, { onProgress: (p) => {
-          $("exportStatus").textContent = "Composing… ".concat(Math.round(p * 100), "%");
-        } });
+        const blob = await renderWav(settings, seconds, (progress) => {
+          $("exportStatus").textContent = "Composing… ".concat(Math.round(progress * 100), "%");
+        });
         const url = URL.createObjectURL(blob), link = document.createElement("a");
         link.href = url;
         link.download = "stillwave-".concat(settings.style, "-").concat(settings.seed, ".wav");
@@ -2618,8 +2642,14 @@
         else if (reducedMotion.addListener) reducedMotion.addListener(syncMotion);
       }
     }
-    window.addEventListener("resize", () => drawScore());
+    window.addEventListener("resize", () => {
+      score.invalidateSize();
+      drawScore();
+    });
+    window.addEventListener("pagehide", flush);
     document.addEventListener("visibilitychange", () => {
+      if (document.hidden) flush();
+      if (!native) engine.watch(!document.hidden);
       readState();
       syncMotion();
     });
