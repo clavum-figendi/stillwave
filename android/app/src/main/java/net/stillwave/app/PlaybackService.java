@@ -99,23 +99,18 @@ public final class PlaybackService extends Service {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(noisy, filter, Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(noisy, filter);
         receiverRegistered = true;
-        main.post(tick);
     }
     private final BroadcastReceiver noisy = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) pausePlayback();
         }
     };
-    private final Runnable tick = new Runnable() {
-        @Override public void run() {
-            if (destroyed) return;
-            if (CLOCK.isPlaying() && controls.duration != 0 && CLOCK.seconds() >= controls.duration * 60.0) {
-                command(STOP, null); return;
-            }
-            if (session != null) updateMediaState();
-            main.postDelayed(this, 500);
-        }
-    };
+    private final Runnable sessionEnd = () -> command(STOP, null);
+    /** One exact callback instead of polling: the clock stands still while paused, so set it again on every change. */
+    private void scheduleEnd() {
+        main.removeCallbacks(sessionEnd);
+        if (CLOCK.isPlaying() && controls.duration != 0) main.postDelayed(sessionEnd, CLOCK.millisUntil(controls.duration * 60.0));
+    }
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         // Do not silently restart audio after process death or reboot.
         if (intent == null) { stopSelf(); return START_NOT_STICKY; }
@@ -138,6 +133,7 @@ public final class PlaybackService extends Service {
                 return;
             }
             if (engine != null) engine.update(controls);
+            scheduleEnd();
         }
         if (START.equals(action)) {
             try { enterForeground(); }
@@ -150,7 +146,7 @@ public final class PlaybackService extends Service {
             if (engine == null) engine = new AudioEngine(this, controls, new AudioEngine.Listener() {
                 @Override public void onPlaying() { main.post(() -> {
                     if (!destroyed && instance == PlaybackService.this && requestedPlaying) {
-                        CLOCK.resume(); updateMediaState(); refreshNotification();
+                        CLOCK.resume(); scheduleEnd(); updateMediaState(); refreshNotification();
                     }
                 }); }
                 @Override public void onFailure(String message) { main.post(() -> {
@@ -162,7 +158,7 @@ public final class PlaybackService extends Service {
         else if (STOP.equals(action)) { error = null; stopServiceCleanly(true); }
     }
     private void pausePlayback() {
-        requestedPlaying = false; CLOCK.pause();
+        requestedPlaying = false; CLOCK.pause(); scheduleEnd();
         if (engine != null) engine.pause();
         if (audioManager != null && focusRequest != null) audioManager.abandonAudioFocusRequest(focusRequest);
         if (session != null) { updateMediaState(); if (foreground) refreshNotification(); }
@@ -203,6 +199,7 @@ public final class PlaybackService extends Service {
         // startForeground is still mandatory even when the notification drawer hides them.
         if (foreground) getSystemService(NotificationManager.class).notify(NOTIFICATION, notification());
     }
+    /** Controllers advance the position themselves from its time and speed, so this is only sent when playback changes. */
     private void updateMediaState() {
         session.setPlaybackState(new PlaybackState.Builder()
                 .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_STOP)

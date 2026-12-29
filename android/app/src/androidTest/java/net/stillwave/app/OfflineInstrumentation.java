@@ -105,6 +105,20 @@ public final class OfflineInstrumentation extends Instrumentation {
         if (android.os.Build.VERSION.SDK_INT >= 33) require(getTargetContext().checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED, "Playback works with notifications denied");
         evaluate(web, "NativeAudio.pause(); NativeAudio.start('{}'); true"); SystemClock.sleep(400);
         require(new JSONObject(PlaybackService.stateJson()).getBoolean("playing"), "Rapid pause/resume clock acknowledges play");
+        // Move the session to just before a one-minute limit: the service's own timer has to end it.
+        java.lang.reflect.Field clock = PlaybackService.class.getDeclaredField("CLOCK"), played = net.stillwave.audio.SessionClock.class.getDeclaredField("accumulated");
+        clock.setAccessible(true); played.setAccessible(true);
+        played.setLong(clock.get(null), 59_000_000_000L);
+        evaluate(web, "NativeAudio.update('{\"duration\":1}'); true");
+        deadline = SystemClock.elapsedRealtime() + 4000;
+        while (new JSONObject(PlaybackService.stateJson()).getBoolean("playing") && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(100);
+        JSONObject ended = new JSONObject(PlaybackService.stateJson());
+        require(!ended.getBoolean("playing") && ended.getDouble("elapsed") == 0, "Session timer ends playback: " + ended);
+        SystemClock.sleep(500);
+        evaluate(web, "NativeAudio.start('{\"duration\":0}'); true");
+        deadline = SystemClock.elapsedRealtime() + 8000;
+        while (!new JSONObject(PlaybackService.stateJson()).getBoolean("playing") && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(100);
+        require(new JSONObject(PlaybackService.stateJson()).getBoolean("playing"), "Playback starts again after a timed session");
         long before = new JSONObject(PlaybackService.stateJson()).getLong("renderedFrames");
         runOnMainSync(() -> activity.moveTaskToBack(true));
         getUiAutomation().executeShellCommand("input keyevent KEYCODE_SLEEP").close();

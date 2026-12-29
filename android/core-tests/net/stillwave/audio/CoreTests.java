@@ -96,6 +96,7 @@ public final class CoreTests {
         check(clock.seconds() == 2, "pause retains elapsed");
         clock.resume(); now[0] = 9_000_000_000L;
         check(clock.seconds() == 3, "resume continues elapsed");
+        check(clock.millisUntil(10) == 7000 && clock.millisUntil(3.0001) == 1 && clock.millisUntil(2) == 0, "timer counts down played time only");
         clock.reset(); check(clock.seconds() == 0, "stop resets elapsed");
         check(Settings.from(Map.of("rateHz", 7)).rate == 7, "web rateHz alias");
         check(Settings.from(Map.of("seed", 9_007_199_254_740_991L)).seed == 9_007_199_254_740_991L, "safe JS integer seed");

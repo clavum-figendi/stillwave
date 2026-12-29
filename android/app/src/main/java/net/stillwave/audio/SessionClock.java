@@ -20,4 +20,6 @@ public final class SessionClock {
     public synchronized double seconds() {
         return (accumulated + (playing ? Math.max(0, nanos.getAsLong() - started) : 0)) / 1_000_000_000.0;
     }
+    /** Milliseconds of play left before the given session time, rounded up; 0 once it has passed. */
+    public long millisUntil(double end) { return (long) Math.ceil(Math.max(0, end - seconds()) * 1000); }
 }
