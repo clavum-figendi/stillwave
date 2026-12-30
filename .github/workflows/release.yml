@@ -1,0 +1,44 @@
+name: Release the Android app
+# By hand: Actions → Release the Android app → Run workflow. It takes the last APK of main that passed the tests in
+# android.yml, which signs it, and publishes it with the notes in RELEASE.md.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish it (without this, the release is only rehearsed)
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Fetch the last APK that passed its tests
+        run: |
+          read -r run commit < <(gh run list --workflow android.yml --branch main --status success --limit 1 --json databaseId,headSha --jq '.[] | "\(.databaseId) \(.headSha)"')
+          gh run download "$run" --name stillwave-apk
+          echo "COMMIT=$commit" >> "$GITHUB_ENV"
+      - name: Check it
+        env:
+          SIGNER: d47509154eaf45a52051b581db49127446521232076c71f60ff5a4c8fb10aba0
+        run: |
+          PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH" tested=android/app/build/outputs/apk/release/app-release.apk
+          apk=Stillwave-$(aapt2 dump badging "$tested" | sed -n "s/^package:.* versionName='\([^']*\)'.*/\1/p").apk; mv "$tested" "$apk"
+          # Phones refuse an update that is signed with another key than the version before.
+          apksigner verify --print-certs "$apk" | tee signature
+          grep -q "certificate SHA-256 digest: $SIGNER" signature || { echo '::error::This APK is not signed with the key of the earlier releases.'; exit 1; }
+          sha256sum "$apk" | tee SHA256SUMS
+          echo "APK=$apk" >> "$GITHUB_ENV"
+      - name: Publish it
+        if: inputs.publish
+        run: |
+          version=${APK%.apk}; tail -n +2 RELEASE.md > notes.md
+          gh release create "v${version##*-}" "$APK" SHA256SUMS --target "$COMMIT" --title "$(head -1 RELEASE.md | sed 's/^# //')" --notes-file notes.md

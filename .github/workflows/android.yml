@@ -5,6 +5,7 @@ on:
     paths:
       - 'android/**'
       - 'web/**'
+      - 'RELEASE.md'
       - '.github/workflows/android.yml'
   workflow_dispatch:
 permissions:
@@ -60,12 +61,15 @@ jobs:
         run: ./gradlew --no-daemon :app:coreTest :app:test :app:lintRelease :app:assembleRelease :app:assembleDebug :app:assembleDebugAndroidTest
       - name: Verify release APK signature
         run: '"$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs android/app/build/outputs/apk/release/app-release.apk'
+      # release.yml publishes this file, once the emulator jobs below have passed.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: stillwave-apk
-          path: android/app/build/outputs/apk/release/app-release.apk
+          path: |
+            android/app/build/outputs/apk/release/app-release.apk
+            RELEASE.md
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 90
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: stillwave-emulator-apks

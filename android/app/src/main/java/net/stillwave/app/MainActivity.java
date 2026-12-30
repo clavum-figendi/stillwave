@@ -20,6 +20,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.view.WindowInsets;
+import android.widget.FrameLayout;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -60,21 +61,26 @@ public final class MainActivity extends Activity {
         web.addJavascriptInterface(new NativeAudio(), "NativeAudio");
         web.setWebChromeClient(new WebChromeClient()); // No file chooser, geolocation, mic or camera grants.
         web.setWebViewClient(new BundledClient());
-        setContentView(web);
-        // Android 15 enforces edge-to-edge: protect the UI with system/cutout padding.
+        FrameLayout frame = new FrameLayout(this);
+        frame.addView(web);
+        // Android 15 draws apps behind the system bars and the keyboard. A WebView ignores padding, so a frame makes room.
         if (Build.VERSION.SDK_INT >= 30) {
-            web.setOnApplyWindowInsetsListener((view, insets) -> {
-                android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
-                return insets;
+            frame.setOnApplyWindowInsetsListener((view, insets) -> {
+                android.graphics.Insets room = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                view.setPadding(room.left, room.top, room.right, room.bottom);
+                return WindowInsets.CONSUMED;
             });
         }
+        setContentView(frame);
         web.loadUrl(HOME);
     }
     @Override protected void onResume() { super.onResume(); visible = true; }
     @Override protected void onPause() { visible = false; super.onPause(); }
+    /** Back closes an open sheet first. Then the app leaves the screen and plays on. */
     @Override public void onBackPressed() {
-        if (web.canGoBack()) web.goBack(); else moveTaskToBack(true);
+        web.evaluateJavascript("(d => Boolean(d) && !d.close())([...document.querySelectorAll('dialog[open]')].pop())", closed -> {
+            if (!"true".equals(closed)) moveTaskToBack(true);
+        });
     }
     @Override protected void onDestroy() {
         trustedDocument.set(false); main.removeCallbacksAndMessages(null);

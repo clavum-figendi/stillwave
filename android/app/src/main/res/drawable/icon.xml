@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The whole drawing as the background, so that launchers cut their shape out of it instead of framing it. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher"/>
+    <foreground android:drawable="@android:color/transparent"/>
+</adaptive-icon>

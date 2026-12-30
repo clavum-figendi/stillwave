@@ -24,6 +24,8 @@ if [ "$API" -ge 33 ]; then
   adb shell pm set-permission-flags net.stillwave.app android.permission.POST_NOTIFICATIONS user-set user-fixed
 fi
 bash "$ROOT/android/prepare-offline-device.sh" "$API"
+# A busy emulator complains about its own launcher, in front of the app.
+adb shell settings put global hide_error_dialogs 1
 adb shell input keyevent KEYCODE_WAKEUP
 adb shell wm dismiss-keyguard
 # Clearing historical logs is not a prerequisite for testing the application.

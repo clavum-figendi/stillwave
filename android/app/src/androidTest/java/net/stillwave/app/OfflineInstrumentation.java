@@ -7,7 +7,9 @@ import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.view.KeyEvent;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.webkit.WebView;
 import org.json.JSONObject;
 import java.util.concurrent.CountDownLatch;
@@ -66,6 +68,19 @@ public final class OfflineInstrumentation extends Instrumentation {
     private static void require(boolean condition, String message) {
         if (!condition) throw new AssertionError(message);
     }
+    /** The page keeps clear of the system bars, which Android 15 draws over the app; Back closes a sheet, not the app. */
+    private void checkWindow(WebView web) throws Exception {
+        if (android.os.Build.VERSION.SDK_INT >= 30) runOnMainSync(() -> {
+            android.graphics.Insets bars = web.getRootWindowInsets().getInsets(WindowInsets.Type.systemBars());
+            int[] at = new int[2]; web.getLocationInWindow(at);
+            require(bars.top > 0 && at[1] >= bars.top && at[1] + web.getHeight() <= web.getRootView().getHeight() - bars.bottom, "Page at " + at[1] + ", " + web.getHeight() + " high, under " + bars);
+        });
+        evaluate(web, "document.getElementById('settingsSheet').showModal()");
+        sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+        long deadline = SystemClock.elapsedRealtime() + 8000;
+        while (!"true".equals(evaluate(web, "document.querySelector('dialog[open]')===null"))) { require(SystemClock.elapsedRealtime() < deadline, "Back closes the sheet"); SystemClock.sleep(50); }
+        require(web.hasWindowFocus(), "The app stays on screen");
+    }
     private void coldOfflineLaunch() throws Exception {
         require(MainActivity.isBundled(android.net.Uri.parse(MainActivity.HOME)), "Accept bundled HTTPS origin");
         for (String url : new String[] {"file:///data/data/net.stillwave.app/secret", "content://media/secret", "https://example.com/assets/web/index.html", "https://appassets.androidplatform.net.evil/assets/web/index.html", "https://appassets.androidplatform.net/assets/web/%2e%2e/secret", "https://appassets.androidplatform.net:444/assets/web/index.html", "https://evil@appassets.androidplatform.net/assets/web/index.html"}) {
@@ -77,7 +92,7 @@ public final class OfflineInstrumentation extends Instrumentation {
         require(android.provider.Settings.Global.getInt(getTargetContext().getContentResolver(), "airplane_mode_on", 0) == 1, "CI must enable airplane mode");
         Activity activity = startActivitySync(new Intent(getTargetContext(), MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         AtomicReference<WebView> view = new AtomicReference<>();
-        runOnMainSync(() -> view.set((WebView) ((ViewGroup) activity.findViewById(android.R.id.content)).getChildAt(0)));
+        runOnMainSync(() -> view.set((WebView) ((ViewGroup) ((ViewGroup) activity.findViewById(android.R.id.content)).getChildAt(0)).getChildAt(0)));
         WebView web = view.get();
         long deadline = SystemClock.elapsedRealtime() + 30000;
         // about:blank can initially report complete before loadUrl commits. Wait
@@ -89,6 +104,7 @@ public final class OfflineInstrumentation extends Instrumentation {
         }
         require("true".equals(evaluate(web, "location.origin==='https://appassets.androidplatform.net' && typeof NativeAudio==='object' && document.querySelectorAll('button').length>0")), "Offline UI and bridge present");
         require("true".equals(evaluate(web, "Array.prototype.every.call(document.querySelectorAll('script[src]'),function(script){return script.src.indexOf(location.origin+'/assets/web/')===0;})")), "Every script is bundled on the trusted origin");
+        checkWindow(web);
         // Exercise expanded settings through the real DOM event handlers before
         // the first offline playback. Reflection below observes validated service
         // controls, not a JavaScript bridge stub or saved UI-only preferences.
@@ -136,9 +152,7 @@ public final class OfflineInstrumentation extends Instrumentation {
         long before = new JSONObject(PlaybackService.stateJson()).getLong("renderedFrames");
         runOnMainSync(() -> activity.moveTaskToBack(true));
         getUiAutomation().executeShellCommand("input keyevent KEYCODE_SLEEP").close();
-        SystemClock.sleep(2200);
-        JSONObject background = new JSONObject(PlaybackService.stateJson());
-        require(background.getBoolean("playing") && background.getLong("renderedFrames") > before + 44100, "Screen-off native playback continues");
+        JSONObject background = awaitState("Screen-off native playback continues beyond frame " + before, state -> state.getBoolean("playing") && state.getLong("renderedFrames") > before + 88200);
         require(background.optBoolean("wakeLockHeld"), "Partial wake lock held while playing");
         runOnMainSync(() -> PlaybackService.dispatchIfRunning(PlaybackService.PAUSE, null));
         SystemClock.sleep(600);

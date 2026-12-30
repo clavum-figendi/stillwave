@@ -1,7 +1,6 @@
 # Stillwave Android
 
-Native Java Android app: `net.stillwave.app`, version `1.1.0` (3), minimum API 26,
-compile/target API 35. Java 17, Gradle wrapper 8.9 (distribution SHA-256 pinned),
+Native Java Android app: `net.stillwave.app`, minimum API 26, compile/target API 35. Java 17, Gradle wrapper 8.9 (distribution SHA-256 pinned),
 Android Gradle Plugin 8.7.3. No AndroidX or other runtime dependencies.
 
 ## Build
@@ -45,7 +44,7 @@ Keep the same signing key for future app updates. Never commit signing material.
    `STILLWAVE_KEYSTORE_B64`, `STILLWAVE_STORE_PASSWORD`, and
    `STILLWAVE_KEY_PASSWORD` GitHub repository secrets; there is no unsigned CI fallback.
 3. `apksigner verify --verbose --print-certs` verifies the release artifact.
-4. Artifact **`stillwave-apk`** contains the signed release APK.
+4. Artifact **`stillwave-apk`** contains the signed release APK, which `release.yml` publishes.
 5. API 26, 29 and 35 x86_64 emulator jobs download the debug APKs and cold-launch
    after `pm clear`, with airplane mode set, Wi-Fi/mobile data disabled, and
    notification permission explicitly denied on API 33+.

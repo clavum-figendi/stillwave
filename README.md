@@ -6,8 +6,8 @@ streaming, analytics, external fonts or paid generation APIs.
 
 ## Get Stillwave
 
-- **Android:** 2.2.0 is the current source version; the latest signed APK is [1.1.0](https://github.com/clavum-figendi/stillwave/releases/tag/v1.1.0).
-- **Runtime evidence:** [Android 8, 10 and 15 emulator run](https://github.com/clavum-figendi/stillwave/actions/runs/43152424725),
+- **Android:** the signed APK is in the [latest release](https://github.com/clavum-figendi/stillwave/releases/latest).
+- **Runtime evidence:** every build is [run on Android 8, 10 and 15 emulators](https://github.com/clavum-figendi/stillwave/actions/workflows/android.yml),
   including cold offline start, UI controls, notification transport and screen-off
   native playback. Physical-device/OEM battery behavior is not yet measured.
 
@@ -150,9 +150,14 @@ https://pmc.ncbi.nlm.nih.gov/articles/PMC11499863/.
 ## Hosting and updates
 
 The static app is hosted by GitHub Pages using `.github/workflows/pages.yml`.
-Android builds use `.github/workflows/android.yml`. Releases are signed using a
+Android builds use `.github/workflows/android.yml`. They are signed using a
 private keystore supplied by GitHub Actions secrets; no signing secrets belong in
 this repository. Keep the original signing key for future APK updates.
+
+To release the Android app, raise `versionCode` and `versionName` in
+`android/app/build.gradle`, write its notes in `RELEASE.md`, push to `main` and, once
+the Android workflow is green, run **Actions › Release the Android app**. It publishes
+the APK that was tested.
 
 Source is MIT licensed. Third-party patents, if relevant to commercialization,
 require independent review; an open-source copyright license is not a patent
